@@ -1,0 +1,6 @@
+{
+  "name": "Pince-94 | Poszt-szovjet Búvóhely",
+  "description": "1990-es évekbeli poszt-szovjet looter shooter búvóhely bázis belső nézetben, fejleszthető állomásokkal, rácsos raktárral és valós idejű fizikával.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

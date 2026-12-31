@@ -1,0 +1,86 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Barlow Condensed", sans-serif;
+  --font-sans: "Plus Jakarta Sans", sans-serif;
+  --font-mono: "JetBrains Mono", monospace;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background-color: #0d0e0f;
+    color: #e5e2db;
+    font-family: "Plus Jakarta Sans", sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+}
+
+.font-display {
+  font-family: "Barlow Condensed", sans-serif;
+}
+
+.font-mono-tabular {
+  font-family: "JetBrains Mono", monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Clean custom scrollbars for dark bunker panels */
+.bunker-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.bunker-scroll::-webkit-scrollbar-track {
+  background: rgba(15, 16, 17, 0.6);
+}
+
+.bunker-scroll::-webkit-scrollbar-thumb {
+  background: rgba(138, 132, 118, 0.45);
+}
+
+.bunker-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(186, 152, 92, 0.65);
+}
+
+/* Range sliders styled like analog Soviet dial tracks */
+input[type="range"].bunker-range {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 4px;
+  background: rgba(255, 255, 255, 0.14);
+  outline: none;
+}
+
+input[type="range"].bunker-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  background: #c89d54;
+  border: 1px solid #f0e4cc;
+  cursor: pointer;
+}
+
+input[type="range"].bunker-range::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  background: #c89d54;
+  border: 1px solid #f0e4cc;
+  border-radius: 0;
+  cursor: pointer;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
