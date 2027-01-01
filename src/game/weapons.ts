@@ -145,98 +145,383 @@ export function buildWeaponViewModel(id: WeaponId): BuiltWeaponView {
     return m;
   };
 
-  // Lightweight procedural PBR textures for close-up weapon wood, blued metal & tactical glove fabric
-  const makeWoodTex = (base: string, dark: string) => {
-    const c = document.createElement('canvas');
-    c.width = 256;
-    c.height = 128;
-    const ctx = c.getContext('2d')!;
-    ctx.fillStyle = base;
-    ctx.fillRect(0, 0, 256, 128);
-    ctx.strokeStyle = dark;
-    for (let i = 0; i < 42; i++) {
-      const y = (i / 42) * 128;
-      ctx.globalAlpha = 0.14 + ((i * 37) % 10) * 0.025;
-      ctx.lineWidth = 1.5 + (i % 3);
-      ctx.beginPath();
-      ctx.moveTo(0, y);
-      ctx.bezierCurveTo(85, y + Math.sin(i * 1.3) * 8, 170, y - Math.cos(i * 0.9) * 8, 256, y);
-      ctx.stroke();
+  // High-resolution 512x512 procedural PBR texture builder (albedo + Sobel normal + roughness)
+  const makeWeaponPbr = (
+    size: number,
+    draw: (
+      aCtx: CanvasRenderingContext2D,
+      hCtx: CanvasRenderingContext2D,
+      rCtx: CanvasRenderingContext2D,
+      w: number,
+      h: number,
+    ) => void,
+    normStrength = 3.2,
+    repeatX = 1,
+    repeatY = 1,
+  ) => {
+    const aC = document.createElement('canvas');
+    const hC = document.createElement('canvas');
+    const rC = document.createElement('canvas');
+    aC.width = hC.width = rC.width = size;
+    aC.height = hC.height = rC.height = size;
+    const aCtx = aC.getContext('2d')!;
+    const hCtx = hC.getContext('2d')!;
+    const rCtx = rC.getContext('2d')!;
+    draw(aCtx, hCtx, rCtx, size, size);
+
+    // Convert height canvas -> tileable OpenGL tangent-space normal map
+    const src = hCtx.getImageData(0, 0, size, size).data;
+    const nC = document.createElement('canvas');
+    nC.width = nC.height = size;
+    const nCtx = nC.getContext('2d')!;
+    const nImg = nCtx.createImageData(size, size);
+    const nd = nImg.data;
+    const sampleH = (x: number, y: number) => src[((((y % size) + size) % size) * size + (((x % size) + size) % size)) * 4] / 255;
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        const dx = (sampleH(x + 1, y) - sampleH(x - 1, y)) * normStrength;
+        const dy = (sampleH(x, y + 1) - sampleH(x, y - 1)) * normStrength;
+        const nx = -dx;
+        const ny = dy;
+        const inv = 1 / Math.sqrt(nx * nx + ny * ny + 1);
+        const p = (y * size + x) * 4;
+        nd[p] = Math.max(0, Math.min(255, ((nx * inv * 0.5 + 0.5) * 255) | 0));
+        nd[p + 1] = Math.max(0, Math.min(255, ((ny * inv * 0.5 + 0.5) * 255) | 0));
+        nd[p + 2] = Math.max(0, Math.min(255, ((inv * 0.5 + 0.5) * 255) | 0));
+        nd[p + 3] = 255;
+      }
     }
-    ctx.globalAlpha = 1;
-    const t = new THREE.CanvasTexture(c);
-    t.colorSpace = THREE.SRGBColorSpace;
-    t.wrapS = THREE.RepeatWrapping;
-    t.wrapT = THREE.RepeatWrapping;
-    disposables.push(t);
-    return t;
-  };
-  const makeMetalTex = (base: string) => {
-    const c = document.createElement('canvas');
-    c.width = 128;
-    c.height = 128;
-    const ctx = c.getContext('2d')!;
-    ctx.fillStyle = base;
-    ctx.fillRect(0, 0, 128, 128);
-    for (let i = 0; i < 220; i++) {
-      const y = (i * 29) % 128;
-      ctx.fillStyle = i % 2 === 0 ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.16)';
-      ctx.fillRect((i * 53) % 128, y, 26, 1.2);
-    }
-    const t = new THREE.CanvasTexture(c);
-    t.colorSpace = THREE.SRGBColorSpace;
-    t.wrapS = THREE.RepeatWrapping;
-    t.wrapT = THREE.RepeatWrapping;
-    disposables.push(t);
-    return t;
-  };
-  const makeFabricTex = (base: string) => {
-    const c = document.createElement('canvas');
-    c.width = 128;
-    c.height = 128;
-    const ctx = c.getContext('2d')!;
-    ctx.fillStyle = base;
-    ctx.fillRect(0, 0, 128, 128);
-    for (let y = 0; y < 128; y += 4) {
-      ctx.fillStyle = y % 8 === 0 ? 'rgba(255,255,255,0.045)' : 'rgba(0,0,0,0.12)';
-      ctx.fillRect(0, y, 128, 2);
-    }
-    for (let x = 0; x < 128; x += 6) {
-      ctx.fillStyle = 'rgba(0,0,0,0.07)';
-      ctx.fillRect(x, 0, 2, 128);
-    }
-    const t = new THREE.CanvasTexture(c);
-    t.colorSpace = THREE.SRGBColorSpace;
-    t.wrapS = THREE.RepeatWrapping;
-    t.wrapT = THREE.RepeatWrapping;
-    t.repeat.set(3, 3);
-    disposables.push(t);
-    return t;
+    nCtx.putImageData(nImg, 0, 0);
+
+    const cfg = (c: HTMLCanvasElement, srgb: boolean) => {
+      const t = new THREE.CanvasTexture(c);
+      t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+      t.wrapS = THREE.RepeatWrapping;
+      t.wrapT = THREE.RepeatWrapping;
+      t.repeat.set(repeatX, repeatY);
+      disposables.push(t);
+      return t;
+    };
+    return {
+      map: cfg(aC, true),
+      normalMap: cfg(nC, false),
+      roughnessMap: cfg(rC, false),
+    };
   };
 
-  const bluedTex = makeMetalTex('#212528');
-  const parkerTex = makeMetalTex('#2e3234');
-  const walnutTex = makeWoodTex('#5d361d', '#2b1609');
-  const darkWalnutTex = makeWoodTex('#452715', '#1d0e06');
-  const sleeveTex = makeFabricTex('#252928');
-  const gloveTex = makeFabricTex('#1e2123');
+  const makeRng = (seed: number) => {
+    let a = seed >>> 0;
+    return () => {
+      a = (a + 0x6d2b79f5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  };
 
-  const bluedSteel = mat(new THREE.MeshStandardMaterial({ map: bluedTex, bumpMap: bluedTex, bumpScale: 0.003, roughness: 0.32, metalness: 0.88 }));
-  const parkerSteel = mat(new THREE.MeshStandardMaterial({ map: parkerTex, bumpMap: parkerTex, bumpScale: 0.004, roughness: 0.46, metalness: 0.8 }));
-  const wood = mat(new THREE.MeshStandardMaterial({ map: walnutTex, bumpMap: walnutTex, bumpScale: 0.008, roughness: 0.62, metalness: 0.04 }));
-  const darkWood = mat(new THREE.MeshStandardMaterial({ map: darkWalnutTex, bumpMap: darkWalnutTex, bumpScale: 0.008, roughness: 0.58, metalness: 0.04 }));
-  const bakelite = mat(new THREE.MeshStandardMaterial({ color: 0x7a2f18, roughness: 0.36, metalness: 0.08 }));
-  const brass = mat(new THREE.MeshStandardMaterial({ color: 0xc29c48, roughness: 0.28, metalness: 0.88 }));
-  const shellRed = mat(new THREE.MeshStandardMaterial({ color: 0x94261f, roughness: 0.48, metalness: 0.08 }));
-  const sightWhite = mat(
-    new THREE.MeshStandardMaterial({ color: 0xe6e0d2, emissive: 0x8fa87f, emissiveIntensity: 0.25 }),
+  const buildSteelPbr = (seed: number, base: string, baseRough: number, scratchAlpha: number, moteAmt: number) =>
+    makeWeaponPbr(
+      512,
+      (a, h, r, w, hh) => {
+        const rng = makeRng(seed);
+        a.fillStyle = base;
+        a.fillRect(0, 0, w, hh);
+        h.fillStyle = '#808080';
+        h.fillRect(0, 0, w, hh);
+        const rv = Math.round(baseRough * 255);
+        r.fillStyle = `rgb(${rv},${rv},${rv})`;
+        r.fillRect(0, 0, w, hh);
+
+        // Oil mottling / subtle gunmetal oxidation patches
+        for (let i = 0; i < moteAmt; i++) {
+          const x = rng() * w;
+          const y = rng() * hh;
+          const rad = 28 + rng() * 88;
+          const dark = rng() > 0.45;
+          const ag = a.createRadialGradient(x, y, 2, x, y, rad);
+          ag.addColorStop(0, dark ? 'rgba(10,12,14,0.22)' : 'rgba(110,118,126,0.08)');
+          ag.addColorStop(1, 'rgba(0,0,0,0)');
+          a.fillStyle = ag;
+          a.fillRect(x - rad, y - rad, rad * 2, rad * 2);
+
+          const rg = r.createRadialGradient(x, y, 2, x, y, rad);
+          rg.addColorStop(0, dark ? 'rgba(215,215,215,0.28)' : 'rgba(95,95,95,0.22)');
+          rg.addColorStop(1, 'rgba(128,128,128,0)');
+          r.fillStyle = rg;
+          r.fillRect(x - rad, y - rad, rad * 2, rad * 2);
+        }
+
+        // Fine bead-blasted / parkerized pitting micro-grain
+        for (let i = 0; i < 6500; i++) {
+          const x = rng() * w;
+          const y = rng() * hh;
+          const bright = rng() > 0.5;
+          a.fillStyle = bright ? 'rgba(200,208,216,0.035)' : 'rgba(0,0,0,0.09)';
+          a.fillRect(x, y, 2, 2);
+          h.fillStyle = bright ? 'rgba(165,165,165,0.26)' : 'rgba(92,92,92,0.26)';
+          h.fillRect(x, y, 2, 2);
+          r.fillStyle = bright ? 'rgba(185,185,185,0.18)' : 'rgba(110,110,110,0.16)';
+          r.fillRect(x, y, 2, 2);
+        }
+
+        // Fine brushed machining lines & subtle handling scratches
+        for (let i = 0; i < 680; i++) {
+          const x = rng() * w;
+          const y = rng() * hh;
+          const len = 28 + rng() * 140;
+          const light = rng() > 0.62;
+          a.strokeStyle = light ? `rgba(195,204,212,${scratchAlpha})` : 'rgba(6,8,10,0.16)';
+          a.lineWidth = light && rng() > 0.85 ? 1.2 : 0.8;
+          a.beginPath();
+          a.moveTo(x, y);
+          a.lineTo(x + len, y + (rng() - 0.5) * 4);
+          a.stroke();
+
+          h.strokeStyle = light ? 'rgba(68,68,68,0.28)' : 'rgba(155,155,155,0.18)';
+          h.beginPath();
+          h.moveTo(x, y);
+          h.lineTo(x + len, y + (rng() - 0.5) * 4);
+          h.stroke();
+
+          if (light) {
+            r.strokeStyle = 'rgba(72,72,72,0.32)';
+            r.beginPath();
+            r.moveTo(x, y);
+            r.lineTo(x + len, y + (rng() - 0.5) * 4);
+            r.stroke();
+          }
+        }
+      },
+      2.6,
+    );
+
+  const buildWeaponWoodPbr = (seed: number, base: [number, number, number], dark: [number, number, number], shellacRough: number) =>
+    makeWeaponPbr(
+      512,
+      (a, h, r, w, hh) => {
+        const rng = makeRng(seed);
+        const aImg = a.createImageData(w, hh);
+        const hImg = h.createImageData(w, hh);
+        const rImg = r.createImageData(w, hh);
+        const ad = aImg.data;
+        const hd = hImg.data;
+        const rd = rImg.data;
+        const p1 = rng() * Math.PI * 2;
+        const p2 = rng() * Math.PI * 2;
+        for (let y = 0; y < hh; y++) {
+          const v = y / hh;
+          // Subtle Russian laminated birch plywood veneer bands
+          const ply = Math.sin(v * Math.PI * 16) * 0.14;
+          for (let x = 0; x < w; x++) {
+            const u = x / w;
+            const wave = Math.sin(u * Math.PI * 2 + p1) * 0.045 + Math.sin(u * Math.PI * 6 + v * 4 + p2) * 0.015;
+            const grain = Math.pow(0.5 + 0.5 * Math.sin((v + wave) * Math.PI * 26), 1.7);
+            const fine = (rng() - 0.5) * 0.08;
+            const streak = Math.sin((v + wave * 1.4) * Math.PI * 110) * 0.05;
+            const t = Math.max(0, Math.min(1, grain * 0.72 + ply + streak + fine));
+            const idx = (y * w + x) * 4;
+            ad[idx] = Math.max(0, Math.min(255, (base[0] + (dark[0] - base[0]) * t) | 0));
+            ad[idx + 1] = Math.max(0, Math.min(255, (base[1] + (dark[1] - base[1]) * t) | 0));
+            ad[idx + 2] = Math.max(0, Math.min(255, (base[2] + (dark[2] - base[2]) * t) | 0));
+            ad[idx + 3] = 255;
+            const hv = Math.max(0, Math.min(255, (145 - t * 68 + fine * 35) | 0));
+            hd[idx] = hd[idx + 1] = hd[idx + 2] = hv;
+            hd[idx + 3] = 255;
+            const rv = Math.max(0, Math.min(255, ((shellacRough + t * 0.22) * 255) | 0));
+            rd[idx] = rd[idx + 1] = rd[idx + 2] = rv;
+            rd[idx + 3] = 255;
+          }
+        }
+        a.putImageData(aImg, 0, 0);
+        h.putImageData(hImg, 0, 0);
+        r.putImageData(rImg, 0, 0);
+        // Subtle worn lacquer scratches
+        for (let i = 0; i < 160; i++) {
+          const x = rng() * w;
+          const y = rng() * hh;
+          const len = 16 + rng() * 68;
+          a.strokeStyle = 'rgba(205,155,102,0.14)';
+          a.lineWidth = 0.8;
+          a.beginPath();
+          a.moveTo(x, y);
+          a.lineTo(x + len, y + (rng() - 0.5) * 10);
+          a.stroke();
+          h.strokeStyle = 'rgba(70,70,70,0.3)';
+          h.beginPath();
+          h.moveTo(x, y);
+          h.lineTo(x + len, y + (rng() - 0.5) * 10);
+          h.stroke();
+        }
+      },
+      3.1,
+    );
+
+  const buildBakelitePbr = () =>
+    makeWeaponPbr(
+      256,
+      (a, h, r, w, hh) => {
+        const rng = makeRng(808);
+        a.fillStyle = '#6f2914';
+        a.fillRect(0, 0, w, hh);
+        h.fillStyle = '#808080';
+        h.fillRect(0, 0, w, hh);
+        r.fillStyle = '#7c7c7c';
+        r.fillRect(0, 0, w, hh);
+        // Characteristic Russian AG-4S phenolic fiberglass swirl marbling
+        for (let i = 0; i < 90; i++) {
+          const x = rng() * w;
+          const y = rng() * hh;
+          const rad = 12 + rng() * 44;
+          const ag = a.createRadialGradient(x, y, 2, x, y, rad);
+          ag.addColorStop(0, rng() > 0.45 ? 'rgba(154,58,22,0.22)' : 'rgba(54,16,8,0.28)');
+          ag.addColorStop(1, 'rgba(0,0,0,0)');
+          a.fillStyle = ag;
+          a.fillRect(x - rad, y - rad, rad * 2, rad * 2);
+        }
+        // Fine molded glass fibers
+        for (let i = 0; i < 380; i++) {
+          const x = rng() * w;
+          const y = rng() * hh;
+          const ang = rng() * Math.PI;
+          const len = 8 + rng() * 20;
+          a.strokeStyle = rng() > 0.5 ? 'rgba(176,78,34,0.18)' : 'rgba(42,14,6,0.22)';
+          a.lineWidth = 1;
+          a.beginPath();
+          a.moveTo(x, y);
+          a.lineTo(x + Math.cos(ang) * len, y + Math.sin(ang) * len);
+          a.stroke();
+          h.strokeStyle = 'rgba(148,148,148,0.2)';
+          h.beginPath();
+          h.moveTo(x, y);
+          h.lineTo(x + Math.cos(ang) * len, y + Math.sin(ang) * len);
+          h.stroke();
+        }
+      },
+      2.2,
+    );
+
+  const buildFabricPbr = (seed: number, baseRGB: [number, number, number], ripstop: boolean) =>
+    makeWeaponPbr(
+      256,
+      (a, h, r, w, hh) => {
+        const rng = makeRng(seed);
+        const aImg = a.createImageData(w, hh);
+        const hImg = h.createImageData(w, hh);
+        const rImg = r.createImageData(w, hh);
+        for (let y = 0; y < hh; y++) {
+          for (let x = 0; x < w; x++) {
+            const weave = ((Math.floor(x / 3) + Math.floor(y / 3)) % 2 === 0 ? 1 : -1) * 0.06;
+            const rip = ripstop && (x % 24 < 2 || y % 24 < 2) ? 0.14 : 0;
+            const grain = (rng() - 0.5) * 0.08;
+            const shade = 1 + weave + rip + grain;
+            const idx = (y * w + x) * 4;
+            aImg.data[idx] = Math.max(0, Math.min(255, (baseRGB[0] * shade) | 0));
+            aImg.data[idx + 1] = Math.max(0, Math.min(255, (baseRGB[1] * shade) | 0));
+            aImg.data[idx + 2] = Math.max(0, Math.min(255, (baseRGB[2] * shade) | 0));
+            aImg.data[idx + 3] = 255;
+            const hv = Math.max(0, Math.min(255, (128 + (weave + rip) * 180 + grain * 45) | 0));
+            hImg.data[idx] = hImg.data[idx + 1] = hImg.data[idx + 2] = hv;
+            hImg.data[idx + 3] = 255;
+            const rv = Math.max(0, Math.min(255, (226 - rip * 26 + grain * 24) | 0));
+            rImg.data[idx] = rImg.data[idx + 1] = rImg.data[idx + 2] = rv;
+            rImg.data[idx + 3] = 255;
+          }
+        }
+        a.putImageData(aImg, 0, 0);
+        h.putImageData(hImg, 0, 0);
+        r.putImageData(rImg, 0, 0);
+      },
+      3.8,
+      2,
+      2,
+    );
+
+  const bluedPbr = buildSteelPbr(401, '#1c2023', 0.56, 0.075, 22);
+  const parkerPbr = buildSteelPbr(402, '#282c2f', 0.68, 0.06, 26);
+  const walnutPbr = buildWeaponWoodPbr(501, [112, 62, 30], [48, 22, 10], 0.52);
+  const darkWalnutPbr = buildWeaponWoodPbr(502, [82, 46, 24], [32, 16, 8], 0.48);
+  const bakelitePbr = buildBakelitePbr();
+  const sleevePbr = buildFabricPbr(601, [38, 42, 40], true);
+  const glovePbr = buildFabricPbr(602, [28, 30, 32], false);
+
+  const bluedSteel = mat(
+    new THREE.MeshStandardMaterial({
+      ...bluedPbr,
+      normalScale: new THREE.Vector2(0.85, 0.85),
+      roughness: 1.0,
+      metalness: 0.72,
+      envMapIntensity: 0.62,
+    }),
   );
-  const sleeve = mat(new THREE.MeshStandardMaterial({ map: sleeveTex, bumpMap: sleeveTex, bumpScale: 0.007, roughness: 0.92, metalness: 0.04 }));
-  const sleevePad = mat(new THREE.MeshStandardMaterial({ color: 0x181b1a, roughness: 0.88, metalness: 0.06 }));
-  const cuff = mat(new THREE.MeshStandardMaterial({ color: 0x141616, roughness: 0.9, metalness: 0.06 }));
-  const glove = mat(new THREE.MeshStandardMaterial({ map: gloveTex, bumpMap: gloveTex, bumpScale: 0.006, roughness: 0.86, metalness: 0.08 }));
-  const gloveTrim = mat(new THREE.MeshStandardMaterial({ color: 0x111314, roughness: 0.74, metalness: 0.14 }));
-  const gloveRib = mat(new THREE.MeshStandardMaterial({ color: 0x2c3033, roughness: 0.78, metalness: 0.14 }));
+  const parkerSteel = mat(
+    new THREE.MeshStandardMaterial({
+      ...parkerPbr,
+      normalScale: new THREE.Vector2(0.95, 0.95),
+      roughness: 1.0,
+      metalness: 0.62,
+      envMapIntensity: 0.55,
+    }),
+  );
+  const wood = mat(
+    new THREE.MeshStandardMaterial({
+      ...walnutPbr,
+      normalScale: new THREE.Vector2(0.9, 0.9),
+      roughness: 1.0,
+      metalness: 0.03,
+      envMapIntensity: 0.72,
+    }),
+  );
+  const darkWood = mat(
+    new THREE.MeshStandardMaterial({
+      ...darkWalnutPbr,
+      normalScale: new THREE.Vector2(0.95, 0.95),
+      roughness: 1.0,
+      metalness: 0.03,
+      envMapIntensity: 0.68,
+    }),
+  );
+  const bakelite = mat(
+    new THREE.MeshStandardMaterial({
+      ...bakelitePbr,
+      normalScale: new THREE.Vector2(0.65, 0.65),
+      roughness: 1.0,
+      metalness: 0.05,
+      envMapIntensity: 0.7,
+    }),
+  );
+  const brass = mat(new THREE.MeshStandardMaterial({ color: 0xb48e42, roughness: 0.36, metalness: 0.84, envMapIntensity: 0.85 }));
+  const shellRed = mat(new THREE.MeshStandardMaterial({ color: 0x8a241d, roughness: 0.54, metalness: 0.06 }));
+  const sightWhite = mat(
+    new THREE.MeshStandardMaterial({
+      color: 0x9c9990,
+      emissive: 0x000000,
+      emissiveIntensity: 0,
+      roughness: 0.95,
+      metalness: 0.0,
+    }),
+  );
+  const sleeve = mat(
+    new THREE.MeshStandardMaterial({
+      ...sleevePbr,
+      normalScale: new THREE.Vector2(0.95, 0.95),
+      roughness: 1.0,
+      metalness: 0.02,
+      envMapIntensity: 0.6,
+    }),
+  );
+  const sleevePad = mat(new THREE.MeshStandardMaterial({ color: 0x171919, roughness: 0.9, metalness: 0.04 }));
+  const cuff = mat(new THREE.MeshStandardMaterial({ color: 0x131515, roughness: 0.92, metalness: 0.04 }));
+  const glove = mat(
+    new THREE.MeshStandardMaterial({
+      ...glovePbr,
+      normalScale: new THREE.Vector2(0.9, 0.9),
+      roughness: 1.0,
+      metalness: 0.05,
+      envMapIntensity: 0.6,
+    }),
+  );
+  const gloveTrim = mat(new THREE.MeshStandardMaterial({ color: 0x111314, roughness: 0.78, metalness: 0.1 }));
+  const gloveRib = mat(new THREE.MeshStandardMaterial({ color: 0x262a2d, roughness: 0.82, metalness: 0.1 }));
 
   const muzzlePoint = new THREE.Object3D();
   const ejectPoint = new THREE.Object3D();

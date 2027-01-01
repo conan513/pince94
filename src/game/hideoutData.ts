@@ -694,7 +694,7 @@ export const DEFAULT_GRAPHICS: GraphicsSettings = {
   upscaleMode: 'quality',
   antiAliasing: 'smaa_msaa',
   sharpness: 0.72,
-  exposure: 1.08,
+  exposure: 0.96,
   bloomEnabled: true,
   filmGrain: 0,
   fov: 86,
@@ -707,12 +707,15 @@ export const DEFAULT_GRAPHICS: GraphicsSettings = {
   bodycamOptics: 0.85,
   motionBlur: true,
   lensEffects: true,
+  lensDirt: 0.45,
+  lensFlare: 0.55,
   contrast: 1.16,
   eyeAdaptation: true,
   ssaoEnabled: true,
   timeOfDayMode: 'realtime',
   timeOfDayHour: 12.5,
   timeCycleSpeed: 0.25,
+  texturePack: 'modernarch',
 };
 
 export const STARTER_STASH: StashItem[] = [

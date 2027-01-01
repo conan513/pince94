@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { BunkerPhysics } from './physics';
-import { TextureLibrary } from './textures';
+import { applyWallBoxUVs, TextureLibrary } from './textures';
 
 export interface ParkourCheckpoint {
   index: number;
@@ -319,26 +319,26 @@ export function buildParkourCourse(
   }
 
   // Perimeter walls (West, East, South, and North wing wall flanking doorway opening x ∈ [2.5, 5.7])
-  const wingWestWall = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.35, wH, wD)), mats.wallMat);
+  const wingWestWall = new THREE.Mesh(trackGeo(applyWallBoxUVs(new THREE.BoxGeometry(0.35, wH, wD), 0.35, wH, wD, wH * 0.5, 3.8, 3.8, 0.4)), mats.wallMat);
   wingWestWall.position.set(wMinX - 0.175, wH * 0.5, wCZ);
   wingWestWall.receiveShadow = true;
   root.add(wingWestWall);
   shootables.push(wingWestWall);
 
-  const wingEastWall = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.35, wH, wD)), mats.wallMat);
+  const wingEastWall = new THREE.Mesh(trackGeo(applyWallBoxUVs(new THREE.BoxGeometry(0.35, wH, wD), 0.35, wH, wD, wH * 0.5, 3.8, 3.8, 2.7)), mats.wallMat);
   wingEastWall.position.set(wMaxX + 0.175, wH * 0.5, wCZ);
   wingEastWall.receiveShadow = true;
   root.add(wingEastWall);
   shootables.push(wingEastWall);
 
-  const wingSouthWall = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(wW + 0.7, wH, 0.35)), mats.wallMat);
+  const wingSouthWall = new THREE.Mesh(trackGeo(applyWallBoxUVs(new THREE.BoxGeometry(wW + 0.7, wH, 0.35), wW + 0.7, wH, 0.35, wH * 0.5, 3.8, 3.8, 1.3)), mats.wallMat);
   wingSouthWall.position.set(wCX, wH * 0.5, wMaxZ + 0.175);
   wingSouthWall.receiveShadow = true;
   root.add(wingSouthWall);
   shootables.push(wingSouthWall);
 
   // Subtle North upper strip closing gap above the main bunker height (3.8..4.6m)
-  const northCap = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(wW, wH - 3.8, 0.36)), mats.wallMat);
+  const northCap = new THREE.Mesh(trackGeo(applyWallBoxUVs(new THREE.BoxGeometry(wW, wH - 3.8, 0.36), wW, wH - 3.8, 0.36, 3.8 + (wH - 3.8) * 0.5, 3.8, 3.8, 0.9)), mats.wallMat);
   northCap.position.set(wCX, 3.8 + (wH - 3.8) * 0.5, wMinZ);
   root.add(northCap);
 

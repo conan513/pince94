@@ -91,7 +91,7 @@ const KEYFRAMES: Keyframe[] = [
   {
     h: 5.75, // Hajnal (civil dawn / sunrise)
     sky: 0xe6946c,
-    winEm: 1.48,
+    winEm: 1.35,
     spot: 0xffa66b,
     spotMul: 0.92,
     bounce: 0xd9927a,
@@ -106,7 +106,7 @@ const KEYFRAMES: Keyframe[] = [
   {
     h: 7.5, // Reggel
     sky: 0xffe4c4,
-    winEm: 2.05,
+    winEm: 1.78,
     spot: 0xffe7c2,
     spotMul: 1.18,
     bounce: 0xdce4ed,
@@ -121,7 +121,7 @@ const KEYFRAMES: Keyframe[] = [
   {
     h: 12.0, // Dél (high crisp daylight)
     sky: 0xeaf4ff,
-    winEm: 2.45,
+    winEm: 1.95,
     spot: 0xfffcf5,
     spotMul: 1.38,
     bounce: 0xd6e6f5,
@@ -136,7 +136,7 @@ const KEYFRAMES: Keyframe[] = [
   {
     h: 16.0, // Délután
     sky: 0xf4eee0,
-    winEm: 2.18,
+    winEm: 1.82,
     spot: 0xfff2dc,
     spotMul: 1.24,
     bounce: 0xdde3eb,
@@ -151,7 +151,7 @@ const KEYFRAMES: Keyframe[] = [
   {
     h: 17.85, // Aranyóra (golden hour)
     sky: 0xf5ab62,
-    winEm: 1.88,
+    winEm: 1.68,
     spot: 0xffaa59,
     spotMul: 1.14,
     bounce: 0xde9e6d,

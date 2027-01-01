@@ -4,6 +4,7 @@ export interface PbrTextureSet {
   map: THREE.CanvasTexture;
   bumpMap: THREE.CanvasTexture;
   roughnessMap: THREE.CanvasTexture;
+  normalMap: THREE.CanvasTexture;
 }
 
 export interface TextureLibrary {
@@ -34,7 +35,56 @@ export interface TextureLibrary {
   graffitiWhiteMap: THREE.CanvasTexture;
   graffitiRedMap: THREE.CanvasTexture;
   dustDotMap: THREE.CanvasTexture;
+  setTexturePack: (pack: 'modernarch' | 'procedural') => void;
+  onTextureUpdate: (cb: () => void) => () => void;
   dispose: () => void;
+}
+
+/**
+ * Re-projects BoxGeometry UVs into true world meters so perimeter walls of any length
+ * share identical 1:1 texel density (zero horizontal stretching) and doorway lintels /
+ * taller wings keep their dado transition at the same physical height above the floor.
+ */
+export function applyWallBoxUVs(
+  geo: THREE.BoxGeometry,
+  width: number,
+  height: number,
+  depth: number,
+  centerY: number,
+  tileW = 3.8,
+  dadoWallH = 3.8,
+  uOffset = 0,
+): THREE.BoxGeometry {
+  const pos = geo.attributes.position as THREE.BufferAttribute;
+  const norm = geo.attributes.normal as THREE.BufferAttribute;
+  const uv = geo.attributes.uv as THREE.BufferAttribute;
+  for (let i = 0; i < pos.count; i++) {
+    const px = pos.getX(i);
+    const py = pos.getY(i);
+    const pz = pos.getZ(i);
+    const nx = Math.abs(norm.getX(i));
+    const nz = Math.abs(norm.getZ(i));
+
+    const worldY = centerY + py;
+    // Below dadoWallH map linearly [0..1]; above dadoWallH fold into upper limewash zone [0.72..0.98]
+    let v: number;
+    if (worldY <= dadoWallH) {
+      v = Math.max(0.004, Math.min(0.996, worldY / dadoWallH));
+    } else {
+      const over = Math.min(1, (worldY - dadoWallH) / 1.4);
+      v = 0.96 - over * 0.22;
+    }
+
+    if (nx > 0.5) {
+      uv.setXY(i, (pz + depth * 0.5 + uOffset) / tileW, v);
+    } else if (nz > 0.5) {
+      uv.setXY(i, (px + width * 0.5 + uOffset) / tileW, v);
+    } else {
+      uv.setXY(i, (px + uOffset) / tileW, (pz + depth * 0.5) / tileW);
+    }
+  }
+  uv.needsUpdate = true;
+  return geo;
 }
 
 function mulberry32(seed: number) {
@@ -159,7 +209,7 @@ function drawNoiseBlobs(
   }
 }
 
-function buildConcreteFloor(anisotropy: number): PbrTextureSet {
+function buildConcreteFloor(anisotropy: number): Omit<PbrTextureSet, 'normalMap'> {
   const size = 512;
   const rand = mulberry32(101);
   const [ac, actx] = createCanvas(size);
@@ -303,7 +353,7 @@ function buildConcreteFloor(anisotropy: number): PbrTextureSet {
 // Photo-real post-Soviet peeling paint plaster wall (inspired directly by Bodycam reference):
 // pale dusty cool-grey upper plaster + muted blue-teal dado, torn crisp flaking edges exposing
 // rough dark brownish-grey concrete substrate underneath, zero blurry polka dots!
-function buildBunkerWall(anisotropy: number, repeatX = 3, repeatY = 1, seed = 202, hasDado = true): PbrTextureSet {
+function buildBunkerWall(anisotropy: number, repeatX = 3, repeatY = 1, seed = 202, hasDado = true): Omit<PbrTextureSet, 'normalMap'> {
   const size = 512;
   const rand = mulberry32(seed);
   const [ac, actx] = createCanvas(size);
@@ -325,8 +375,8 @@ function buildBunkerWall(anisotropy: number, repeatX = 3, repeatY = 1, seed = 20
     // Slight dark rise near floor & damp ceiling lip
     const floorDamp = Math.max(0, (v - 0.8) / 0.2);
     const ceilDamp = Math.max(0, (0.16 - v) / 0.16);
-    const isDado = hasDado && v >= 0.51;
-    const isDadoLine = hasDado && Math.abs(v - 0.51) < 0.008;
+    const isDado = hasDado && v >= 0.61;
+    const isDadoLine = hasDado && Math.abs(v - 0.61) < 0.008;
 
     for (let x = 0; x < size; x++) {
       const u = x / size;
@@ -336,12 +386,12 @@ function buildBunkerWall(anisotropy: number, repeatX = 3, repeatY = 1, seed = 20
       const df = fbmDetail[idx];
       const sf = fbmStain[idx];
       const streak = sampleTileNoise(streakNoise, 32, u * 1.4, v * 0.18);
-      const grain = (rand() - 0.5) * 18;
+      const grain = (rand() - 0.5) * 14;
 
-      // Raw exposed underlying concrete / damaged plaster color
-      const concR = 66 + df * 48 + sf * 24 + grain;
-      const concG = 61 + df * 44 + sf * 18 + grain;
-      const concB = 56 + df * 40 + sf * 12 + grain;
+      // Raw exposed cool-grey cast concrete substrate (no muddy brown noise)
+      const concR = 96 + df * 26 + sf * 16 + grain;
+      const concG = 98 + df * 26 + sf * 16 + grain;
+      const concB = 96 + df * 24 + sf * 14 + grain;
 
       // Paint layer color: cool chalky plaster above, muted Soviet blue-teal oil paint below
       let pr: number;
@@ -349,45 +399,44 @@ function buildBunkerWall(anisotropy: number, repeatX = 3, repeatY = 1, seed = 20
       let pb: number;
       let pRough: number;
       if (isDado) {
-        pr = 64 + df * 24 + sf * 10 + grain * 0.6;
-        pg = 82 + df * 26 + sf * 10 + grain * 0.6;
-        pb = 84 + df * 26 + sf * 10 + grain * 0.6;
-        pRough = 156 + df * 34;
+        pr = 62 + df * 20 + sf * 10 + grain * 0.5;
+        pg = 92 + df * 22 + sf * 10 + grain * 0.5;
+        pb = 92 + df * 20 + sf * 10 + grain * 0.5;
+        pRough = 150 + df * 30;
       } else {
-        pr = 122 + df * 28 - sf * 18 + grain * 0.65;
-        pg = 124 + df * 28 - sf * 16 + grain * 0.65;
-        pb = 123 + df * 26 - sf * 14 + grain * 0.65;
-        pRough = 216 + df * 26;
+        pr = 140 + df * 24 - sf * 14 + grain * 0.55;
+        pg = 142 + df * 24 - sf * 12 + grain * 0.55;
+        pb = 138 + df * 22 - sf * 12 + grain * 0.55;
+        pRough = 216 + df * 24;
       }
       if (isDadoLine) {
-        pr *= 0.56;
-        pg *= 0.56;
-        pb *= 0.56;
+        pr *= 0.42;
+        pg *= 0.42;
+        pb *= 0.42;
       }
 
       // Vertical water seepage darkening from top & slight rust wash
-      const dripFactor = Math.max(0, (streak - 0.48) * 1.9) * (ceilDamp * 0.85 + floorDamp * 0.6 + (isDado ? 0.18 : 0.25));
-      pr -= dripFactor * 36;
-      pg -= dripFactor * 38;
-      pb -= dripFactor * 36;
-      if (streak > 0.72 && sf > 0.55) {
-        pr += 14 * dripFactor;
+      const dripFactor = Math.max(0, (streak - 0.48) * 1.6) * (ceilDamp * 0.75 + floorDamp * 0.5 + (isDado ? 0.14 : 0.18));
+      pr -= dripFactor * 30;
+      pg -= dripFactor * 32;
+      pb -= dripFactor * 30;
+      if (streak > 0.74 && sf > 0.58) {
+        pr += 10 * dripFactor;
         pg -= 4 * dripFactor;
-        pb -= 16 * dripFactor;
+        pb -= 12 * dripFactor;
       }
 
-      // Natural weathered plaster/paint transition (soft organic edge, ZERO cartoon black outline!)
+      // Restrained weathered plaster/paint transition (localized near floor/ceiling damp)
       const zoneBias =
-        (hasDado ? Math.exp(-Math.pow((v - 0.51) * 5.2, 2)) * 0.16 : 0.08) +
-        floorDamp * 0.22 +
-        ceilDamp * 0.16;
-      const peelVal = pf * 0.68 + df * 0.32 - zoneBias;
-      const rawBlend = Math.max(0, Math.min(1, (peelVal - 0.355) / 0.085));
+        floorDamp * floorDamp * 0.28 +
+        ceilDamp * ceilDamp * 0.14;
+      const peelVal = pf * 0.62 + df * 0.38 - zoneBias;
+      const rawBlend = Math.max(0, Math.min(1, (peelVal - 0.29) / 0.055));
       const pBlend = rawBlend * rawBlend * (3 - 2 * rawBlend);
-      const lipShade = 1 - Math.sin(pBlend * Math.PI) * 0.11;
+      const lipShade = 1 - Math.sin(pBlend * Math.PI) * 0.09;
 
-      const expBump = 78 + df * 84 + grain;
-      const paintBump = 152 + (df - 0.5) * 42 + grain * 0.5;
+      const expBump = 92 + df * 48 + grain;
+      const paintBump = 160 + (df - 0.5) * 28 + grain * 0.4;
 
       let r = (concR + (pr - concR) * pBlend) * lipShade;
       let g = (concG + (pg - concG) * pBlend) * lipShade;
@@ -434,22 +483,6 @@ function buildBunkerWall(anisotropy: number, repeatX = 3, repeatY = 1, seed = 20
   bctx.putImageData(bImg, 0, 0);
   rctx.putImageData(rImg, 0, 0);
 
-  // Subtle precast concrete panel seams
-  actx.strokeStyle = 'rgba(22,24,23,0.46)';
-  actx.lineWidth = 2;
-  bctx.strokeStyle = '#303030';
-  bctx.lineWidth = 3;
-  for (const x of [0, size / 2]) {
-    actx.beginPath();
-    actx.moveTo(x, 0);
-    actx.lineTo(x, size);
-    actx.stroke();
-    bctx.beginPath();
-    bctx.moveTo(x, 0);
-    bctx.lineTo(x, size);
-    bctx.stroke();
-  }
-
   return {
     map: configureTexture(ac, true, anisotropy, repeatX, repeatY),
     bumpMap: configureTexture(bc, false, anisotropy, repeatX, repeatY),
@@ -457,7 +490,7 @@ function buildBunkerWall(anisotropy: number, repeatX = 3, repeatY = 1, seed = 20
   };
 }
 
-function buildBrickWall(anisotropy: number): PbrTextureSet {
+function buildBrickWall(anisotropy: number): Omit<PbrTextureSet, 'normalMap'> {
   const size = 512;
   const rand = mulberry32(303);
   const [ac, actx] = createCanvas(size);
@@ -519,7 +552,7 @@ function buildBrickWall(anisotropy: number): PbrTextureSet {
   };
 }
 
-function buildCeilingConcrete(anisotropy: number): PbrTextureSet {
+function buildCeilingConcrete(anisotropy: number): Omit<PbrTextureSet, 'normalMap'> {
   const size = 512;
   const rand = mulberry32(404);
   const [ac, actx] = createCanvas(size);
@@ -615,7 +648,7 @@ function buildMetalSet(
   repeatX = 1,
   repeatY = 1,
   rivets = false,
-): PbrTextureSet {
+): Omit<PbrTextureSet, 'normalMap'> {
   const size = 512;
   const rand = mulberry32(seed);
   const [ac, actx] = createCanvas(size);
@@ -700,7 +733,7 @@ function buildWoodSet(
   planks: number,
   stencil: boolean,
   anisotropy: number,
-): PbrTextureSet {
+): Omit<PbrTextureSet, 'normalMap'> {
   const size = 512;
   const rand = mulberry32(seed);
   const [ac, actx] = createCanvas(size);
@@ -765,7 +798,7 @@ function buildWoodSet(
   };
 }
 
-function buildMedTile(anisotropy: number): PbrTextureSet {
+function buildMedTile(anisotropy: number): Omit<PbrTextureSet, 'normalMap'> {
   const size = 512;
   const rand = mulberry32(505);
   const [ac, actx] = createCanvas(size);
@@ -1292,19 +1325,118 @@ function buildDustDotMap(): THREE.CanvasTexture {
   return tex;
 }
 
+function bumpCanvasToNormalCanvas(bumpCanvas: HTMLCanvasElement, strength = 2.6): HTMLCanvasElement {
+  const w = bumpCanvas.width;
+  const h = bumpCanvas.height;
+  const srcCtx = bumpCanvas.getContext('2d')!;
+  const srcData = srcCtx.getImageData(0, 0, w, h).data;
+  const out = document.createElement('canvas');
+  out.width = w;
+  out.height = h;
+  const outCtx = out.getContext('2d')!;
+  const img = outCtx.createImageData(w, h);
+  const d = img.data;
+  const sample = (x: number, y: number) => {
+    const wx = ((x % w) + w) % w;
+    const wy = ((y % h) + h) % h;
+    return srcData[(wy * w + wx) * 4] / 255;
+  };
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const dx = (sample(x + 1, y) - sample(x - 1, y)) * strength;
+      const dy = (sample(x, y + 1) - sample(x, y - 1)) * strength;
+      const nx = -dx;
+      const ny = dy;
+      const nz = 1;
+      const inv = 1 / Math.sqrt(nx * nx + ny * ny + nz * nz);
+      const p = (y * w + x) * 4;
+      d[p] = clampByte((nx * inv * 0.5 + 0.5) * 255);
+      d[p + 1] = clampByte((ny * inv * 0.5 + 0.5) * 255);
+      d[p + 2] = clampByte((nz * inv * 0.5 + 0.5) * 255);
+      d[p + 3] = 255;
+    }
+  }
+  outCtx.putImageData(img, 0, 0);
+  return out;
+}
+
+function attachNormalPlaceholder(
+  set: Omit<PbrTextureSet, 'normalMap'>,
+  anisotropy: number,
+  strength = 4.6,
+): PbrTextureSet {
+  const nCanvas = bumpCanvasToNormalCanvas(set.bumpMap.image as HTMLCanvasElement, strength);
+  return {
+    ...set,
+    normalMap: configureTexture(nCanvas, false, anisotropy, set.map.repeat.x, set.map.repeat.y, true),
+  };
+}
+
+function snapshotCanvas(tex: THREE.CanvasTexture): HTMLCanvasElement {
+  const src = tex.image as HTMLCanvasElement;
+  const copy = document.createElement('canvas');
+  copy.width = src.width;
+  copy.height = src.height;
+  copy.getContext('2d')!.drawImage(src, 0, 0);
+  return copy;
+}
+
+function drawImageToCanvas(tex: THREE.CanvasTexture, img: CanvasImageSource, overlay?: (ctx: CanvasRenderingContext2D, size: number) => void): void {
+  const canvas = tex.image as HTMLCanvasElement;
+  const imgW = img instanceof HTMLImageElement ? img.naturalWidth : img instanceof HTMLCanvasElement ? img.width : canvas.width;
+  const imgH = img instanceof HTMLImageElement ? img.naturalHeight : img instanceof HTMLCanvasElement ? img.height : canvas.height;
+  if (imgW > 0 && imgH > 0 && (canvas.width !== imgW || canvas.height !== imgH)) {
+    canvas.width = imgW;
+    canvas.height = imgH;
+  }
+  const ctx = canvas.getContext('2d')!;
+  ctx.save();
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+  if (overlay) overlay(ctx, canvas.width);
+  ctx.restore();
+  tex.needsUpdate = true;
+}
+
+function loadPackImage(url: string): Promise<HTMLImageElement | null> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.decoding = 'async';
+    img.onload = () => resolve(img);
+    img.onerror = () => resolve(null);
+    img.src = url;
+  });
+}
+
+function drawCrateStencilOverlay(ctx: CanvasRenderingContext2D, size: number): void {
+  const s = size / 512;
+  ctx.save();
+  ctx.fillStyle = 'rgba(22,19,15,0.44)';
+  ctx.font = `bold ${Math.round(42 * s)}px monospace`;
+  ctx.fillText('7N6 / 5.45', 96 * s, 232 * s);
+  ctx.font = `bold ${Math.round(26 * s)}px monospace`;
+  ctx.fillText('ЗИП · 1991', 132 * s, 286 * s);
+  ctx.strokeStyle = 'rgba(22,19,15,0.36)';
+  ctx.lineWidth = Math.max(2, 4 * s);
+  ctx.strokeRect(68 * s, 174 * s, 376 * s, 146 * s);
+  ctx.restore();
+}
+
 export function createTextureLibrary(renderer: THREE.WebGLRenderer): TextureLibrary {
   const anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
-  const concreteFloor = buildConcreteFloor(anisotropy);
-  const bunkerWall = buildBunkerWall(anisotropy, 3, 1, 202, true);
-  const pillarConcrete = buildBunkerWall(anisotropy, 1, 1, 277, false);
-  const brickWall = buildBrickWall(anisotropy);
-  const ceilingConcrete = buildCeilingConcrete(anisotropy);
-  const rustedMetal = buildMetalSet(111, '#58524a', 1.0, anisotropy, 1, 1, true);
-  const oliveSteel = buildMetalSet(222, '#49533f', 0.35, anisotropy, 1, 1, false);
-  const galvanizedSteel = buildMetalSet(333, '#838788', 0.14, anisotropy, 2, 1, false);
-  const crateWood = buildWoodSet(444, '#7d6542', 4, true, anisotropy);
-  const workbenchWood = buildWoodSet(555, '#685137', 5, false, anisotropy);
-  const medTile = buildMedTile(anisotropy);
+  const concreteFloor = attachNormalPlaceholder(buildConcreteFloor(anisotropy), anisotropy);
+  const bunkerWall = attachNormalPlaceholder(buildBunkerWall(anisotropy, 1, 1, 202, true), anisotropy);
+  const pillarConcrete = attachNormalPlaceholder(buildBunkerWall(anisotropy, 1, 1, 277, false), anisotropy);
+  const brickWall = attachNormalPlaceholder(buildBrickWall(anisotropy), anisotropy);
+  const ceilingConcrete = attachNormalPlaceholder(buildCeilingConcrete(anisotropy), anisotropy);
+  const rustedMetal = attachNormalPlaceholder(buildMetalSet(111, '#58524a', 1.0, anisotropy, 1, 1, true), anisotropy);
+  const oliveSteel = attachNormalPlaceholder(buildMetalSet(222, '#49533f', 0.35, anisotropy, 1, 1, false), anisotropy);
+  const galvanizedSteel = attachNormalPlaceholder(buildMetalSet(333, '#838788', 0.14, anisotropy, 2, 1, false), anisotropy);
+  const crateWood = attachNormalPlaceholder(buildWoodSet(444, '#7d6542', 4, true, anisotropy), anisotropy);
+  const workbenchWood = attachNormalPlaceholder(buildWoodSet(555, '#685137', 5, false, anisotropy), anisotropy);
+  const medTile = attachNormalPlaceholder(buildMedTile(anisotropy), anisotropy);
 
   const rugMap = buildRugMap(anisotropy);
   const exitSignMap = buildExitSignMap(anisotropy);
@@ -1323,7 +1455,7 @@ export function createTextureLibrary(renderer: THREE.WebGLRenderer): TextureLibr
   const graffitiRedMap = buildGraffitiRedMap(anisotropy);
   const dustDotMap = buildDustDotMap();
 
-  const sets = [
+  const sets: PbrTextureSet[] = [
     concreteFloor,
     bunkerWall,
     pillarConcrete,
@@ -1355,6 +1487,106 @@ export function createTextureLibrary(renderer: THREE.WebGLRenderer): TextureLibr
     dustDotMap,
   ];
 
+  // Snapshot original procedural canvases once so pack toggling is instant & lossless
+  const packSpecs: {
+    key: string;
+    set: PbrTextureSet;
+    overlay?: (ctx: CanvasRenderingContext2D, size: number) => void;
+    procMap: HTMLCanvasElement;
+    procRough: HTMLCanvasElement;
+    procNorm: HTMLCanvasElement;
+  }[] = [
+    { key: 'concrete_floor', set: concreteFloor },
+    { key: 'bunker_wall', set: bunkerWall },
+    { key: 'pillar_concrete', set: pillarConcrete },
+    { key: 'brick_wall', set: brickWall },
+    { key: 'ceiling_concrete', set: ceilingConcrete },
+    { key: 'rusted_metal', set: rustedMetal },
+    { key: 'olive_steel', set: oliveSteel },
+    { key: 'galvanized_steel', set: galvanizedSteel },
+    { key: 'crate_wood', set: crateWood, overlay: drawCrateStencilOverlay },
+    { key: 'workbench_wood', set: workbenchWood },
+    { key: 'med_tile', set: medTile },
+  ].map((entry) => ({
+    ...entry,
+    procMap: snapshotCanvas(entry.set.map),
+    procRough: snapshotCanvas(entry.set.roughnessMap),
+    procNorm: snapshotCanvas(entry.set.normalMap),
+  }));
+
+  const listeners = new Set<() => void>();
+  const notifyListeners = () => {
+    for (const cb of listeners) cb();
+  };
+
+  let activePack: 'modernarch' | 'procedural' = 'procedural';
+  let packReqId = 0;
+  let disposed = false;
+  let cachedImages: Map<string, { map: HTMLImageElement | null; normal: HTMLImageElement | null; rough: HTMLImageElement | null }> | null = null;
+
+  const applyModernArchImages = (
+    cache: Map<string, { map: HTMLImageElement | null; normal: HTMLImageElement | null; rough: HTMLImageElement | null }>,
+  ) => {
+    for (const spec of packSpecs) {
+      const entry = cache.get(spec.key);
+      if (!entry) continue;
+      if (entry.map) drawImageToCanvas(spec.set.map, entry.map, spec.overlay);
+      if (entry.normal) drawImageToCanvas(spec.set.normalMap, entry.normal);
+      if (entry.rough) drawImageToCanvas(spec.set.roughnessMap, entry.rough);
+    }
+    notifyListeners();
+  };
+
+  const setTexturePack = (pack: 'modernarch' | 'procedural') => {
+    if (pack === activePack && (pack === 'procedural' || cachedImages)) return;
+    activePack = pack;
+    const reqId = ++packReqId;
+
+    if (pack === 'procedural') {
+      for (const spec of packSpecs) {
+        drawImageToCanvas(spec.set.map, spec.procMap);
+        drawImageToCanvas(spec.set.roughnessMap, spec.procRough);
+        drawImageToCanvas(spec.set.normalMap, spec.procNorm);
+      }
+      notifyListeners();
+      return;
+    }
+
+    if (cachedImages) {
+      applyModernArchImages(cachedImages);
+      return;
+    }
+
+    const base = '/textures/modernarch';
+    Promise.all(
+      packSpecs.map(async (spec) => {
+        const [map, normal, rough] = await Promise.all([
+          loadPackImage(`${base}/${spec.key}_map.png?v=3`),
+          loadPackImage(`${base}/${spec.key}_normal.png?v=3`),
+          loadPackImage(`${base}/${spec.key}_rough.png?v=3`),
+        ]);
+        return { key: spec.key, map, normal, rough };
+      }),
+    ).then((results) => {
+      if (disposed) return;
+      const cache = new Map<string, { map: HTMLImageElement | null; normal: HTMLImageElement | null; rough: HTMLImageElement | null }>();
+      for (const r of results) {
+        cache.set(r.key, { map: r.map, normal: r.normal, rough: r.rough });
+      }
+      cachedImages = cache;
+      if (reqId === packReqId && activePack === 'modernarch') {
+        applyModernArchImages(cache);
+      }
+    });
+  };
+
+  const onTextureUpdate = (cb: () => void) => {
+    listeners.add(cb);
+    return () => {
+      listeners.delete(cb);
+    };
+  };
+
   return {
     concreteFloor,
     bunkerWall,
@@ -1383,11 +1615,16 @@ export function createTextureLibrary(renderer: THREE.WebGLRenderer): TextureLibr
     graffitiWhiteMap,
     graffitiRedMap,
     dustDotMap,
+    setTexturePack,
+    onTextureUpdate,
     dispose() {
+      disposed = true;
+      listeners.clear();
       for (const s of sets) {
         s.map.dispose();
         s.bumpMap.dispose();
         s.roughnessMap.dispose();
+        s.normalMap.dispose();
       }
       for (const t of singles) t.dispose();
     },

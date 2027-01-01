@@ -131,6 +131,7 @@ export interface BuiltFactoryMap {
     sunReachZ: number,
   ) => void;
   update: (elapsed: number, dt: number) => void;
+  setTexturePack: (pack: 'modernarch' | 'procedural') => void;
   dispose: () => void;
 }
 
@@ -143,23 +144,51 @@ function tileMat(
   roughness: number,
   metalness: number,
   bumpScale = 0.05,
+  normal?: THREE.CanvasTexture | null,
+  cloneSink?: THREE.Texture[],
 ): THREE.MeshStandardMaterial {
   const m = map.clone();
   m.needsUpdate = true;
   m.repeat.set(rx, ry);
-  const b = bump ? bump.clone() : null;
+  cloneSink?.push(m);
+  const n = normal ? normal.clone() : null;
+  if (n) {
+    n.needsUpdate = true;
+    n.repeat.set(rx, ry);
+    cloneSink?.push(n);
+  }
+  const b = !n && bump ? bump.clone() : null;
   if (b) {
     b.needsUpdate = true;
     b.repeat.set(rx, ry);
+    cloneSink?.push(b);
   }
-  return new THREE.MeshStandardMaterial({
+  const finalRough = Math.max(0.22, Math.min(0.96, roughness));
+  const autoEnv = metalness > 0.6
+    ? 1.38
+    : metalness > 0.3
+      ? 0.96
+      : finalRough < 0.45
+        ? 1.18
+        : 0.56;
+  const params: THREE.MeshPhysicalMaterialParameters = {
     color,
     map: m,
-    bumpMap: b ?? undefined,
-    bumpScale,
-    roughness,
+    roughness: finalRough,
     metalness,
-  });
+    envMapIntensity: autoEnv,
+    clearcoat: !metalness && finalRough < 0.48 ? 0.72 : 0.0,
+    clearcoatRoughness: 0.18,
+  };
+  if (n) {
+    params.normalMap = n;
+    const ns = Math.max(1.0, Math.min(1.85, bumpScale * 22));
+    params.normalScale = new THREE.Vector2(ns, ns);
+  } else if (b) {
+    params.bumpMap = b;
+    params.bumpScale = bumpScale * 1.6;
+  }
+  return new THREE.MeshPhysicalMaterial(params);
 }
 
 export function buildFactoryMap(
@@ -190,122 +219,140 @@ export function buildFactoryMap(
     return item;
   };
 
-  // Dedicated high-authenticity Soviet industrial procedural textures
+  // Dedicated high-authenticity Soviet industrial textures (ModernArch 128x PBR with procedural fallback)
   const ftex: FactoryTextureSet | null = renderer ? createFactoryTextures(renderer) : null;
   if (ftex) disposables.push(ftex);
+  const clonedTex: THREE.Texture[] = [];
+  const refreshClones = () => {
+    for (const t of clonedTex) t.needsUpdate = true;
+  };
+  const unsubHideoutTex = textures.onTextureUpdate(refreshClones);
+  const unsubFactoryTex = ftex ? ftex.onTextureUpdate(refreshClones) : null;
+  disposables.push({
+    dispose: () => {
+      unsubHideoutTex();
+      unsubFactoryTex?.();
+      for (const t of clonedTex) t.dispose();
+    },
+  });
 
   const floorConcreteMat = track(
     ftex
-      ? tileMat(ftex.concreteFloorMap, ftex.concreteFloorBump, 14, 11, 0xa8a69e, 0.9, 0.05, 0.05)
-      : tileMat(textures.concreteFloor.map, textures.concreteFloor.bumpMap, 12, 10, 0x808078, 0.92, 0.04, 0.05),
+      ? tileMat(ftex.concreteFloorMap, ftex.concreteFloorBump, 14, 11, 0xc8c6be, 0.88, 0.05, 0.05, ftex.concreteFloorNormal, clonedTex)
+      : tileMat(textures.concreteFloor.map, textures.concreteFloor.bumpMap, 12, 10, 0xb0b0a8, 0.9, 0.04, 0.05, textures.concreteFloor.normalMap, clonedTex),
   );
   const tunnelConcreteMat = track(
     ftex
-      ? tileMat(ftex.concreteFloorMap, ftex.concreteFloorBump, 10, 8, 0x62625b, 0.88, 0.06, 0.07)
-      : tileMat(textures.concreteFloor.map, textures.concreteFloor.bumpMap, 8, 6, 0x5c5d56, 0.9, 0.06, 0.06),
+      ? tileMat(ftex.concreteFloorMap, ftex.concreteFloorBump, 10, 8, 0x7c7c74, 0.88, 0.06, 0.07, ftex.concreteFloorNormal, clonedTex)
+      : tileMat(textures.concreteFloor.map, textures.concreteFloor.bumpMap, 8, 6, 0x72736b, 0.9, 0.06, 0.06, textures.concreteFloor.normalMap, clonedTex),
   );
   const dadoWallMat = track(
     ftex
-      ? tileMat(ftex.dadoWallMap, ftex.dadoWallBump, 3, 1, 0xbcb9b0, 0.88, 0.04, 0.05)
-      : tileMat(textures.bunkerWall.map, textures.bunkerWall.bumpMap, 4, 2, 0x76857d, 0.9, 0.04, 0.05),
+      ? tileMat(ftex.dadoWallMap, ftex.dadoWallBump, 3, 1, 0xd8d5cc, 0.88, 0.04, 0.05, ftex.dadoWallNormal, clonedTex)
+      : tileMat(textures.bunkerWall.map, textures.bunkerWall.bumpMap, 4, 2, 0xa8b5ad, 0.9, 0.04, 0.05, textures.bunkerWall.normalMap, clonedTex),
   );
   const wallBrickMat = track(
     ftex
-      ? tileMat(ftex.brickWallMap, ftex.brickWallBump, 9, 4, 0xb8a898, 0.92, 0.02, 0.08)
-      : tileMat(textures.brickWall.map, textures.brickWall.bumpMap, 8, 3.5, 0x9b8e7f, 0.92, 0.02, 0.08),
+      ? tileMat(ftex.brickWallMap, ftex.brickWallBump, 9, 4, 0xd4c8ba, 0.92, 0.02, 0.08, ftex.brickWallNormal, clonedTex)
+      : tileMat(textures.brickWall.map, textures.brickWall.bumpMap, 8, 3.5, 0xc4b8a8, 0.92, 0.02, 0.08, textures.brickWall.normalMap, clonedTex),
   );
   const concreteWallMat = track(
-    tileMat(textures.pillarConcrete.map, textures.pillarConcrete.bumpMap, 2, 4, 0x86857d, 0.9, 0.03, 0.06),
+    tileMat(textures.pillarConcrete.map, textures.pillarConcrete.bumpMap, 2, 4, 0xb4b3ab, 0.9, 0.03, 0.06, textures.pillarConcrete.normalMap, clonedTex),
   );
   const ceilingMat = track(
-    tileMat(textures.ceilingConcrete.map, textures.ceilingConcrete.bumpMap, 10, 8, 0x565853, 0.95, 0.05, 0.04),
+    tileMat(textures.ceilingConcrete.map, textures.ceilingConcrete.bumpMap, 10, 8, 0x7c7e78, 0.95, 0.05, 0.04, textures.ceilingConcrete.normalMap, clonedTex),
   );
   const rustSteelMat = track(
-    tileMat(textures.rustedMetal.map, textures.rustedMetal.bumpMap, 2, 2, 0x885c42, 0.72, 0.68, 0.07),
+    tileMat(textures.rustedMetal.map, textures.rustedMetal.bumpMap, 2, 2, 0xd4cbc0, 0.72, 0.68, 0.07, textures.rustedMetal.normalMap, clonedTex),
   );
   const darkSteelMat = track(
-    new THREE.MeshStandardMaterial({ color: 0x2c3133, roughness: 0.54, metalness: 0.8 }),
+    new THREE.MeshPhysicalMaterial({ color: 0x2c3133, roughness: 0.48, metalness: 0.86, anisotropy: 0.38, envMapIntensity: 1.25 }),
   );
   const chromeMat = track(
-    new THREE.MeshStandardMaterial({ color: 0xbac0c2, roughness: 0.24, metalness: 0.92 }),
+    new THREE.MeshPhysicalMaterial({ color: 0xc8ced0, roughness: 0.12, metalness: 1.0, envMapIntensity: 1.85 }),
   );
   const oliveDoorMat = track(
-    tileMat(textures.oliveSteel.map, textures.oliveSteel.bumpMap, 1.2, 1.5, 0x5a654b, 0.6, 0.55, 0.03),
+    tileMat(textures.oliveSteel.map, textures.oliveSteel.bumpMap, 1.2, 1.5, 0xcad1c2, 0.56, 0.48, 0.03, textures.oliveSteel.normalMap, clonedTex),
   );
   const blueCorrMat = track(
     ftex
-      ? tileMat(ftex.corrugatedBlue, ftex.corrugatedBump, 2.5, 1, 0xffffff, 0.62, 0.55, 0.08)
-      : tileMat(textures.galvanizedSteel.map, textures.galvanizedSteel.bumpMap, 3, 1.5, 0x2c5674, 0.68, 0.52, 0.06),
+      ? tileMat(ftex.corrugatedBlue, ftex.corrugatedBump, 2.5, 1, 0xffffff, 0.54, 0.58, 0.08, ftex.corrugatedBlueNormal, clonedTex)
+      : tileMat(textures.galvanizedSteel.map, textures.galvanizedSteel.bumpMap, 3, 1.5, 0x2c5674, 0.58, 0.52, 0.06, textures.galvanizedSteel.normalMap, clonedTex),
   );
   const redCorrMat = track(
     ftex
-      ? tileMat(ftex.corrugatedRed, ftex.corrugatedBump, 2.5, 1, 0xffffff, 0.66, 0.45, 0.08)
-      : tileMat(textures.rustedMetal.map, textures.rustedMetal.bumpMap, 2, 2, 0x8d3629, 0.72, 0.42, 0.06),
+      ? tileMat(ftex.corrugatedRed, ftex.corrugatedBump, 2.5, 1, 0xffffff, 0.62, 0.44, 0.08, ftex.corrugatedRedNormal, clonedTex)
+      : tileMat(textures.rustedMetal.map, textures.rustedMetal.bumpMap, 2, 2, 0x8d3629, 0.68, 0.42, 0.06, textures.rustedMetal.normalMap, clonedTex),
   );
   const grateMat = track(
     ftex
-      ? tileMat(ftex.grateMap, ftex.grateBump, 6, 1.5, 0xbec2c4, 0.54, 0.82, 0.08)
-      : new THREE.MeshStandardMaterial({ color: 0x454a4d, roughness: 0.58, metalness: 0.82 }),
+      ? tileMat(ftex.grateMap, ftex.grateBump, 6, 1.5, 0xd8dcde, 0.44, 0.88, 0.08, ftex.grateNormal, clonedTex)
+      : new THREE.MeshPhysicalMaterial({ color: 0x454a4d, roughness: 0.46, metalness: 0.88, envMapIntensity: 1.3 }),
   );
   const showerTileMat = track(
     ftex
-      ? tileMat(ftex.showerTileMap, ftex.showerTileBump, 4, 2, 0xffffff, 0.36, 0.08, 0.05)
-      : tileMat(textures.medTile.map, textures.medTile.bumpMap, 4, 2, 0x89a093, 0.45, 0.08, 0.02),
+      ? tileMat(ftex.showerTileMap, ftex.showerTileBump, 4, 2, 0xffffff, 0.28, 0.0, 0.05, ftex.showerTileNormal, clonedTex)
+      : tileMat(textures.medTile.map, textures.medTile.bumpMap, 4, 2, 0xb6cabd, 0.34, 0.0, 0.02, textures.medTile.normalMap, clonedTex),
   );
   const officeFloorMat = track(
     ftex
-      ? tileMat(ftex.officeWoodMap, null, 6, 6, 0xffffff, 0.76, 0.04, 0.02)
-      : tileMat(textures.workbenchWood.map, textures.workbenchWood.bumpMap, 4, 4, 0x7c6348, 0.78, 0.04, 0.03),
+      ? tileMat(ftex.officeWoodMap, null, 6, 6, 0xffffff, 0.58, 0.0, 0.02, ftex.officeWoodNormal, clonedTex)
+      : tileMat(textures.workbenchWood.map, textures.workbenchWood.bumpMap, 4, 4, 0xb09678, 0.62, 0.0, 0.03, textures.workbenchWood.normalMap, clonedTex),
   );
   const yellowRailMat = track(
-    new THREE.MeshStandardMaterial({ color: 0xc9942a, roughness: 0.48, metalness: 0.48 }),
+    new THREE.MeshPhysicalMaterial({ color: 0xc9942a, roughness: 0.36, metalness: 0.35, clearcoat: 0.68, clearcoatRoughness: 0.22, envMapIntensity: 1.2 }),
   );
   const yellowHazardMat = track(
-    new THREE.MeshStandardMaterial({
+    new THREE.MeshPhysicalMaterial({
       color: 0xd1a036,
       map: textures.hazardStripeMap,
-      roughness: 0.68,
-      metalness: 0.16,
+      roughness: 0.64,
+      metalness: 0.08,
+      envMapIntensity: 0.68,
     }),
   );
   const forkliftYellowMat = track(
-    new THREE.MeshStandardMaterial({ color: 0xcf8c1f, roughness: 0.46, metalness: 0.3 }),
+    new THREE.MeshPhysicalMaterial({ color: 0xcf8c1f, roughness: 0.34, metalness: 0.22, clearcoat: 0.8, clearcoatRoughness: 0.18, envMapIntensity: 1.32 }),
   );
   const forkliftRedMat = track(
-    new THREE.MeshStandardMaterial({ color: 0xa23326, roughness: 0.5, metalness: 0.28 }),
+    new THREE.MeshPhysicalMaterial({ color: 0xa23326, roughness: 0.36, metalness: 0.22, clearcoat: 0.78, clearcoatRoughness: 0.18, envMapIntensity: 1.28 }),
   );
   const woodCrateMat = track(
-    tileMat(textures.crateWood.map, textures.crateWood.bumpMap, 1, 1, 0x9f8158, 0.86, 0.02, 0.05),
+    tileMat(textures.crateWood.map, textures.crateWood.bumpMap, 1, 1, 0xd8cdb8, 0.92, 0.0, 0.05, textures.crateWood.normalMap, clonedTex),
   );
   const deskWoodMat = track(
-    tileMat(textures.workbenchWood.map, textures.workbenchWood.bumpMap, 2, 1, 0x7d5836, 0.72, 0.04, 0.03),
+    tileMat(textures.workbenchWood.map, textures.workbenchWood.bumpMap, 2, 1, 0xc8b298, 0.56, 0.0, 0.03, textures.workbenchWood.normalMap, clonedTex),
   );
   const palletWoodMat = track(
-    new THREE.MeshStandardMaterial({ color: 0x8b704d, roughness: 0.92, metalness: 0.0 }),
+    new THREE.MeshPhysicalMaterial({ color: 0x8b704d, roughness: 0.94, metalness: 0.0, specularIntensity: 0.22, envMapIntensity: 0.42 }),
   );
   const cardboardMat = track(
-    new THREE.MeshStandardMaterial({ color: 0x8e7453, map: textures.cardboardMap, roughness: 0.9, metalness: 0.0 }),
+    new THREE.MeshPhysicalMaterial({ color: 0x8e7453, map: textures.cardboardMap, roughness: 0.94, metalness: 0.0, specularIntensity: 0.2, envMapIntensity: 0.4 }),
   );
   const rubberMat = track(
-    new THREE.MeshStandardMaterial({ color: 0x1e1f20, roughness: 0.92, metalness: 0.02 }),
+    new THREE.MeshPhysicalMaterial({ color: 0x1e1f20, roughness: 0.94, metalness: 0.0, specularIntensity: 0.18, envMapIntensity: 0.35 }),
   );
   const ceramicWhiteMat = track(
-    new THREE.MeshStandardMaterial({ color: 0xc8cdc4, roughness: 0.28, metalness: 0.05 }),
+    new THREE.MeshPhysicalMaterial({ color: 0xd0d5cc, roughness: 0.2, metalness: 0.0, ior: 1.56, clearcoat: 0.94, clearcoatRoughness: 0.1, envMapIntensity: 1.48 }),
   );
   const redValveMat = track(
-    new THREE.MeshStandardMaterial({ color: 0x9e2c24, roughness: 0.46, metalness: 0.55 }),
+    new THREE.MeshPhysicalMaterial({ color: 0x9e2c24, roughness: 0.34, metalness: 0.3, clearcoat: 0.82, clearcoatRoughness: 0.16, envMapIntensity: 1.32 }),
   );
   const tentCanvasMat = track(
-    new THREE.MeshStandardMaterial({ color: 0x4b5840, roughness: 0.94, side: THREE.DoubleSide }),
+    new THREE.MeshPhysicalMaterial({ color: 0x4b5840, roughness: 0.96, metalness: 0.0, sheen: 0.65, sheenRoughness: 0.85, specularIntensity: 0.15, envMapIntensity: 0.36, side: THREE.DoubleSide }),
   );
   const sandbagMat = track(
-    new THREE.MeshStandardMaterial({ color: 0x7b7159, roughness: 0.96, metalness: 0.0 }),
+    new THREE.MeshPhysicalMaterial({ color: 0x7b7159, roughness: 0.96, metalness: 0.0, sheen: 0.52, sheenRoughness: 0.9, specularIntensity: 0.15, envMapIntensity: 0.34 }),
   );
   const glassPaneMat = track(
     new THREE.MeshPhysicalMaterial({
       color: 0x9cb8c4,
-      roughness: 0.18,
-      metalness: 0.1,
+      roughness: 0.12,
+      metalness: 0.0,
+      ior: 1.52,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.08,
+      envMapIntensity: 1.65,
       transparent: true,
       opacity: 0.32,
       depthWrite: false,
@@ -1732,6 +1779,9 @@ export function buildFactoryMap(
     zoneNameAt,
     setDaylight,
     update,
+    setTexturePack: (pack) => {
+      ftex?.setTexturePack(pack);
+    },
     dispose: () => {
       for (const d of disposables) d.dispose();
     },

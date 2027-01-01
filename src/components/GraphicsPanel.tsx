@@ -87,6 +87,29 @@ export function GraphicsPanel({
             </div>
           </div>
 
+          {/* Texture pack selector */}
+          <div>
+            <div className="text-xs font-semibold text-[#e6e0d4]">Textúracsomag (PBR)</div>
+            <div className="mt-2 grid grid-cols-2 gap-1.5">
+              {[
+                { id: 'modernarch' as const, label: 'ModernArch HD (PBR)' },
+                { id: 'procedural' as const, label: 'Eredeti eljárási' },
+              ].map((m) => (
+                <button
+                  key={m.id}
+                  onClick={() => patch('texturePack', m.id)}
+                  className={`border px-2.5 py-2 text-xs font-medium transition-colors cursor-pointer ${
+                    (settings.texturePack ?? 'modernarch') === m.id
+                      ? 'border-[#c89d54] bg-[#c89d54] text-[#111210]'
+                      : 'border-[#383a36] bg-[#1a1c1d] text-[#c2bdb1] hover:border-[#6e6a60]'
+                  }`}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
           {/* Anti-aliasing mode */}
           <div>
             <div className="text-xs font-semibold text-[#e6e0d4]">Élsimítás (Anti-Aliasing)</div>
@@ -238,6 +261,32 @@ export function GraphicsPanel({
               step={0.02}
               value={settings.bodycamOptics ?? 0.78}
               onChange={(v) => patch('bodycamOptics', v)}
+            />
+            <SliderField
+              label="Lencse kosz (ujjlenyomat + por)"
+              valueLabel={
+                (settings.lensDirt ?? 0.45) <= 0.01
+                  ? 'Ki'
+                  : `${Math.round((settings.lensDirt ?? 0.45) * 100)}%`
+              }
+              min={0}
+              max={1}
+              step={0.02}
+              value={settings.lensDirt ?? 0.45}
+              onChange={(v) => patch('lensDirt', v)}
+            />
+            <SliderField
+              label="Lencse becsillanás (flare)"
+              valueLabel={
+                (settings.lensFlare ?? 0.55) <= 0.01
+                  ? 'Ki'
+                  : `${Math.round((settings.lensFlare ?? 0.55) * 100)}%`
+              }
+              min={0}
+              max={1}
+              step={0.02}
+              value={settings.lensFlare ?? 0.55}
+              onChange={(v) => patch('lensFlare', v)}
             />
             <SliderField
               label="Filmszemcse"

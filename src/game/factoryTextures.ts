@@ -3,19 +3,29 @@ import * as THREE from 'three';
 export interface FactoryTextureSet {
   dadoWallMap: THREE.CanvasTexture;
   dadoWallBump: THREE.CanvasTexture;
+  dadoWallNormal: THREE.CanvasTexture;
   corrugatedBlue: THREE.CanvasTexture;
   corrugatedRed: THREE.CanvasTexture;
   corrugatedBump: THREE.CanvasTexture;
+  corrugatedBlueNormal: THREE.CanvasTexture;
+  corrugatedRedNormal: THREE.CanvasTexture;
   grateMap: THREE.CanvasTexture;
   grateBump: THREE.CanvasTexture;
+  grateNormal: THREE.CanvasTexture;
   showerTileMap: THREE.CanvasTexture;
   showerTileBump: THREE.CanvasTexture;
+  showerTileNormal: THREE.CanvasTexture;
   officeWoodMap: THREE.CanvasTexture;
+  officeWoodNormal: THREE.CanvasTexture;
   concreteFloorMap: THREE.CanvasTexture;
   concreteFloorBump: THREE.CanvasTexture;
+  concreteFloorNormal: THREE.CanvasTexture;
   brickWallMap: THREE.CanvasTexture;
   brickWallBump: THREE.CanvasTexture;
+  brickWallNormal: THREE.CanvasTexture;
   makeStencil: (title: string, sub: string, bg: string, fg: string, border?: string) => THREE.CanvasTexture;
+  setTexturePack: (pack: 'modernarch' | 'procedural') => void;
+  onTextureUpdate: (cb: () => void) => () => void;
   dispose: () => void;
 }
 
@@ -355,23 +365,185 @@ export function createFactoryTextures(renderer: THREE.WebGLRenderer): FactoryTex
     return track(tex);
   };
 
+  const makeNormalFromBump = (bumpTex: THREE.CanvasTexture | null, strength = 2.6) => {
+    const c = document.createElement('canvas');
+    if (!bumpTex) {
+      c.width = 256;
+      c.height = 256;
+      const ctx = c.getContext('2d')!;
+      ctx.fillStyle = '#8080ff';
+      ctx.fillRect(0, 0, 256, 256);
+      return track(cfgTex(c, false, maxAniso, 1, 1));
+    }
+    const src = bumpTex.image as HTMLCanvasElement;
+    const w = src.width;
+    const h = src.height;
+    c.width = w;
+    c.height = h;
+    const srcData = src.getContext('2d')!.getImageData(0, 0, w, h).data;
+    const ctx = c.getContext('2d')!;
+    const out = ctx.createImageData(w, h);
+    const d = out.data;
+    const sample = (x: number, y: number) =>
+      srcData[((((y % h) + h) % h) * w + (((x % w) + w) % w)) * 4] / 255;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const dx = (sample(x + 1, y) - sample(x - 1, y)) * strength;
+        const dy = (sample(x, y + 1) - sample(x, y - 1)) * strength;
+        const nx = -dx;
+        const ny = dy;
+        const inv = 1 / Math.sqrt(nx * nx + ny * ny + 1);
+        const p = (y * w + x) * 4;
+        d[p] = Math.max(0, Math.min(255, ((nx * inv * 0.5 + 0.5) * 255) | 0));
+        d[p + 1] = Math.max(0, Math.min(255, ((ny * inv * 0.5 + 0.5) * 255) | 0));
+        d[p + 2] = Math.max(0, Math.min(255, ((inv * 0.5 + 0.5) * 255) | 0));
+        d[p + 3] = 255;
+      }
+    }
+    ctx.putImageData(out, 0, 0);
+    return track(cfgTex(c, false, maxAniso, 1, 1));
+  };
+
+  const dadoWallNormal = makeNormalFromBump(dadoWallBump, 4.8);
+  const corrugatedBlueNormal = makeNormalFromBump(corrugatedBump, 5.2);
+  const corrugatedRedNormal = makeNormalFromBump(corrugatedBump, 5.2);
+  const grateNormal = makeNormalFromBump(grateBump, 5.6);
+  const showerTileNormal = makeNormalFromBump(showerTileBump, 4.6);
+  const officeWoodNormal = makeNormalFromBump(null);
+  const concreteFloorNormal = makeNormalFromBump(concreteFloorBump, 4.4);
+  const brickWallNormal = makeNormalFromBump(brickWallBump, 5.4);
+
+  const snapshot = (tex: THREE.CanvasTexture) => {
+    const src = tex.image as HTMLCanvasElement;
+    const copy = document.createElement('canvas');
+    copy.width = src.width;
+    copy.height = src.height;
+    copy.getContext('2d')!.drawImage(src, 0, 0);
+    return copy;
+  };
+  const drawTo = (tex: THREE.CanvasTexture, img: CanvasImageSource) => {
+    const c = tex.image as HTMLCanvasElement;
+    const ctx = c.getContext('2d')!;
+    ctx.save();
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.clearRect(0, 0, c.width, c.height);
+    ctx.drawImage(img, 0, 0, c.width, c.height);
+    ctx.restore();
+    tex.needsUpdate = true;
+  };
+  const loadImg = (url: string): Promise<HTMLImageElement | null> =>
+    new Promise((resolve) => {
+      const img = new Image();
+      img.decoding = 'async';
+      img.onload = () => resolve(img);
+      img.onerror = () => resolve(null);
+      img.src = url;
+    });
+
+  const specs = [
+    { key: 'factory_dado', map: dadoWallMap, norm: dadoWallNormal },
+    { key: 'factory_corr_blue', map: corrugatedBlue, norm: corrugatedBlueNormal },
+    { key: 'factory_corr_red', map: corrugatedRed, norm: corrugatedRedNormal },
+    { key: 'factory_grate', map: grateMap, norm: grateNormal },
+    { key: 'med_tile', map: showerTileMap, norm: showerTileNormal },
+    { key: 'factory_office_wood', map: officeWoodMap, norm: officeWoodNormal },
+    { key: 'concrete_floor', map: concreteFloorMap, norm: concreteFloorNormal },
+    { key: 'brick_wall', map: brickWallMap, norm: brickWallNormal },
+  ].map((s) => ({
+    ...s,
+    procMap: snapshot(s.map),
+    procNorm: snapshot(s.norm),
+  }));
+
+  const listeners = new Set<() => void>();
+  const notify = () => {
+    for (const cb of listeners) cb();
+  };
+  let activePack: 'modernarch' | 'procedural' = 'procedural';
+  let reqId = 0;
+  let disposed = false;
+  let cache: Map<string, { map: HTMLImageElement | null; norm: HTMLImageElement | null }> | null = null;
+
+  const setTexturePack = (pack: 'modernarch' | 'procedural') => {
+    if (pack === activePack && (pack === 'procedural' || cache)) return;
+    activePack = pack;
+    const myReq = ++reqId;
+    if (pack === 'procedural') {
+      for (const s of specs) {
+        drawTo(s.map, s.procMap);
+        drawTo(s.norm, s.procNorm);
+      }
+      notify();
+      return;
+    }
+    if (cache) {
+      for (const s of specs) {
+        const hit = cache.get(s.key);
+        if (hit?.map) drawTo(s.map, hit.map);
+        if (hit?.norm) drawTo(s.norm, hit.norm);
+      }
+      notify();
+      return;
+    }
+    Promise.all(
+      specs.map(async (s) => {
+        const [map, norm] = await Promise.all([
+          loadImg(`/textures/modernarch/${s.key}_map.png`),
+          loadImg(`/textures/modernarch/${s.key}_normal.png`),
+        ]);
+        return { key: s.key, map, norm };
+      }),
+    ).then((results) => {
+      if (disposed) return;
+      const m = new Map<string, { map: HTMLImageElement | null; norm: HTMLImageElement | null }>();
+      for (const r of results) m.set(r.key, { map: r.map, norm: r.norm });
+      cache = m;
+      if (myReq === reqId && activePack === 'modernarch') {
+        for (const s of specs) {
+          const hit = m.get(s.key);
+          if (hit?.map) drawTo(s.map, hit.map);
+          if (hit?.norm) drawTo(s.norm, hit.norm);
+        }
+        notify();
+      }
+    });
+  };
+
   return {
     dadoWallMap,
     dadoWallBump,
+    dadoWallNormal,
     corrugatedBlue,
     corrugatedRed,
     corrugatedBump,
+    corrugatedBlueNormal,
+    corrugatedRedNormal,
     grateMap,
     grateBump,
+    grateNormal,
     showerTileMap,
     showerTileBump,
+    showerTileNormal,
     officeWoodMap,
+    officeWoodNormal,
     concreteFloorMap,
     concreteFloorBump,
+    concreteFloorNormal,
     brickWallMap,
     brickWallBump,
+    brickWallNormal,
     makeStencil,
+    setTexturePack,
+    onTextureUpdate: (cb) => {
+      listeners.add(cb);
+      return () => {
+        listeners.delete(cb);
+      };
+    },
     dispose: () => {
+      disposed = true;
+      listeners.clear();
       for (const t of disposables) t.dispose();
     },
   };

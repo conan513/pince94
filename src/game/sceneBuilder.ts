@@ -9,7 +9,7 @@ import { ITEM_DEFS } from './hideoutData';
 import { buildParkourCourse, ParkourCourseHandle } from './parkourCourse';
 import { BunkerPhysics, ColliderShapeSpec } from './physics';
 import { buildShootingRange, ShootingRangeHandle } from './shootingRange';
-import { TextureLibrary } from './textures';
+import { applyWallBoxUVs, TextureLibrary } from './textures';
 import { StationId, StationLevels, StashItem } from './types';
 
 export interface StationHandle {
@@ -49,22 +49,47 @@ export interface BuiltHideout {
     baseBounceIntensity: number;
     target: THREE.Object3D;
   }[];
+  giBounceLights: {
+    light: THREE.PointLight;
+    baseIntensity: number;
+    driver: 'daylight' | 'lamp' | 'static';
+    syncTodColor?: boolean;
+  }[];
   applyStationLevels: (levels: StationLevels, stash: StashItem[]) => void;
   updateStashVisuals: (stash: StashItem[], stashLevel: number) => void;
   dispose: () => void;
 }
 
 function makeMat(
-  params: THREE.MeshStandardMaterialParameters,
-  tex?: { map?: THREE.Texture; bumpMap?: THREE.Texture; roughnessMap?: THREE.Texture },
-): THREE.MeshStandardMaterial {
-  return new THREE.MeshStandardMaterial({
-    ...params,
-    map: tex?.map ?? params.map,
-    bumpMap: tex?.bumpMap ?? params.bumpMap,
-    bumpScale: params.bumpScale ?? 0.025,
-    roughnessMap: tex?.roughnessMap ?? params.roughnessMap,
-  });
+  params: THREE.MeshPhysicalMaterialParameters,
+  tex?: { map?: THREE.Texture; bumpMap?: THREE.Texture; roughnessMap?: THREE.Texture; normalMap?: THREE.Texture },
+): THREE.MeshPhysicalMaterial {
+  const cfg: THREE.MeshPhysicalMaterialParameters = { ...params };
+  const map = tex?.map ?? params.map;
+  if (map) cfg.map = map;
+  else delete cfg.map;
+  const normalMap = tex?.normalMap ?? params.normalMap;
+  if (normalMap) {
+    cfg.normalMap = normalMap;
+    cfg.normalScale = params.normalScale ?? new THREE.Vector2(1.2, 1.2);
+    cfg.envMapIntensity = params.envMapIntensity ?? 0.9;
+    delete cfg.bumpMap;
+    delete cfg.bumpScale;
+  } else {
+    delete cfg.normalMap;
+    delete cfg.normalScale;
+    const bumpMap = tex?.bumpMap ?? params.bumpMap;
+    if (bumpMap) {
+      cfg.bumpMap = bumpMap;
+      cfg.bumpScale = params.bumpScale ?? 0.025;
+    } else {
+      delete cfg.bumpMap;
+    }
+  }
+  const roughnessMap = tex?.roughnessMap ?? params.roughnessMap;
+  if (roughnessMap) cfg.roughnessMap = roughnessMap;
+  else delete cfg.roughnessMap;
+  return new THREE.MeshPhysicalMaterial(cfg);
 }
 
 function addContactShadow(
@@ -156,6 +181,7 @@ function buildCrate(
   d: number,
   woodMat: THREE.Material,
   metalMat: THREE.Material,
+  lidMat: THREE.Material = woodMat,
 ): THREE.Group {
   const g = new THREE.Group();
   const body = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), woodMat);
@@ -170,10 +196,11 @@ function buildCrate(
   const botBand = new THREE.Mesh(new THREE.BoxGeometry(w + 0.012, stripH, d + 0.012), metalMat);
   botBand.position.y = -h * 0.5 + 0.05;
   g.add(botBand);
-  // Lid bevel
-  const lid = new THREE.Mesh(new THREE.BoxGeometry(w + 0.02, 0.04, d + 0.02), woodMat);
+  // Lid bevel (clean planked wood without side stencil)
+  const lid = new THREE.Mesh(new THREE.BoxGeometry(w + 0.02, 0.04, d + 0.02), lidMat);
   lid.position.y = h * 0.5 + 0.012;
   lid.castShadow = true;
+  lid.receiveShadow = true;
   g.add(lid);
   return g;
 }
@@ -459,29 +486,204 @@ export function buildHideoutScene(tex: TextureLibrary, physics: BunkerPhysics): 
     return m;
   };
 
-  // Shared PBR material palette (photo-real peeling concrete relief, zero flat plastic look)
-  const floorMat = trackMat(makeMat({ color: 0xd8dad6, roughness: 0.88, metalness: 0.06, bumpScale: 0.072 }, tex.concreteFloor));
-  const wallMat = trackMat(makeMat({ color: 0xe6e8e8, roughness: 0.9, metalness: 0.03, bumpScale: 0.078 }, tex.bunkerWall));
-  const pillarMat = trackMat(makeMat({ color: 0xdcdedb, roughness: 0.92, metalness: 0.03, bumpScale: 0.075 }, tex.pillarConcrete));
-  const brickMat = trackMat(makeMat({ color: 0xd2cbc2, roughness: 0.92, metalness: 0.03, bumpScale: 0.065 }, tex.brickWall));
-  const ceilMat = trackMat(makeMat({ color: 0xd2d4d0, roughness: 0.94, metalness: 0.02, bumpScale: 0.068 }, tex.ceilingConcrete));
-  const rustSteelMat = trackMat(makeMat({ color: 0x9b958b, roughness: 0.72, metalness: 0.65, bumpScale: 0.03 }, tex.rustedMetal));
-  const oliveMat = trackMat(makeMat({ color: 0x9ba38f, roughness: 0.56, metalness: 0.52, bumpScale: 0.02 }, tex.oliveSteel));
-  const galvMat = trackMat(makeMat({ color: 0xb4b8b9, roughness: 0.36, metalness: 0.82, bumpScale: 0.015 }, tex.galvanizedSteel));
-  const crateMat = trackMat(makeMat({ color: 0xc4b79e, roughness: 0.82, metalness: 0.05, bumpScale: 0.03 }, tex.crateWood));
-  const benchWoodMat = trackMat(makeMat({ color: 0xb8a58b, roughness: 0.76, metalness: 0.06, bumpScale: 0.025 }, tex.workbenchWood));
-  const gunmetalMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x26292b, roughness: 0.32, metalness: 0.86 }));
-  const chromeMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xc6cbcd, roughness: 0.16, metalness: 0.94 }));
-  const darkIronMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x222324, roughness: 0.58, metalness: 0.78 }));
-  const redValveMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x8f2920, roughness: 0.48, metalness: 0.45 }));
-  const bakeliteMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x7c341d, roughness: 0.38, metalness: 0.12 }));
-  const enamelWhiteMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xcfcac0, roughness: 0.28, metalness: 0.15 }));
-  const hazardMat = trackMat(new THREE.MeshStandardMaterial({ map: tex.hazardStripeMap, roughness: 0.7, metalness: 0.12 }));
-  const medTileMat = trackMat(makeMat({ color: 0xc6c8c1, roughness: 0.52, metalness: 0.06, bumpScale: 0.02 }, tex.medTile));
-  const rubberDarkMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x1e2021, roughness: 0.86, metalness: 0.08 }));
-  const rubberGreyMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x6f7169, roughness: 0.85, metalness: 0.05 }));
-  const brassMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xb68d46, roughness: 0.28, metalness: 0.88 }));
-  const toolboxBlueMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x385770, roughness: 0.42, metalness: 0.65 }));
+  // Physically distinct PBR material palette:
+  // Matte mineral dielectrics (low envMapIntensity) vs satin oil/varnish vs glazed ceramic vs anisotropic bare metals
+  const floorMat = trackMat(makeMat({
+    color: 0xdedfd9,
+    roughness: 0.9,
+    metalness: 0.0,
+    ior: 1.5,
+    specularIntensity: 0.36,
+    normalScale: new THREE.Vector2(1.16, 1.16),
+    envMapIntensity: 0.68,
+  }, tex.concreteFloor));
+  const wallMat = trackMat(makeMat({
+    color: 0xeaeae6,
+    roughness: 0.96, // driven by roughnessMap: satin oil-paint dado (~0.58) vs matte chalky plaster (~0.88)
+    metalness: 0.0,
+    ior: 1.48,
+    specularIntensity: 0.48,
+    clearcoat: 0.08,
+    clearcoatRoughness: 0.42,
+    normalScale: new THREE.Vector2(1.12, 1.12),
+    envMapIntensity: 0.74,
+  }, tex.bunkerWall));
+  const pillarMat = trackMat(makeMat({
+    color: 0xe0e0dc,
+    roughness: 0.94,
+    metalness: 0.0,
+    ior: 1.5,
+    specularIntensity: 0.28,
+    normalScale: new THREE.Vector2(1.06, 1.06),
+    envMapIntensity: 0.52,
+  }, tex.pillarConcrete));
+  const brickMat = trackMat(makeMat({
+    color: 0xe6ddd2,
+    roughness: 0.95,
+    metalness: 0.0,
+    ior: 1.48,
+    specularIntensity: 0.24,
+    normalScale: new THREE.Vector2(1.85, 1.85),
+    envMapIntensity: 0.46,
+  }, tex.brickWall));
+  const ceilMat = trackMat(makeMat({
+    color: 0xd8d8d2,
+    roughness: 0.96,
+    metalness: 0.0,
+    specularIntensity: 0.22,
+    normalScale: new THREE.Vector2(1.05, 1.05),
+    envMapIntensity: 0.48,
+  }, tex.ceilingConcrete));
+  const rustSteelMat = trackMat(makeMat({
+    color: 0xd6cec5,
+    roughness: 0.84,
+    metalness: 0.42,
+    specularIntensity: 0.42,
+    normalScale: new THREE.Vector2(1.6, 1.6),
+    envMapIntensity: 0.82,
+  }, tex.rustedMetal));
+  const oliveMat = trackMat(makeMat({
+    color: 0xd4dacd,
+    roughness: 0.58,
+    metalness: 0.36,
+    clearcoat: 0.32,
+    clearcoatRoughness: 0.36,
+    normalScale: new THREE.Vector2(1.12, 1.12),
+    envMapIntensity: 1.08,
+  }, tex.oliveSteel));
+  const galvMat = trackMat(makeMat({
+    color: 0xd8dcde,
+    roughness: 0.38,
+    metalness: 0.92,
+    anisotropy: 0.68,
+    normalScale: new THREE.Vector2(1.05, 1.05),
+    envMapIntensity: 1.48,
+  }, tex.galvanizedSteel));
+  const crateMat = trackMat(makeMat({
+    color: 0xe6decb,
+    roughness: 0.93,
+    metalness: 0.0,
+    specularIntensity: 0.26,
+    sheen: 0.16,
+    sheenRoughness: 0.88,
+    normalScale: new THREE.Vector2(1.42, 1.42),
+    envMapIntensity: 0.46,
+  }, tex.crateWood));
+  const crateLidMat = trackMat(makeMat({
+    color: 0xded0b6,
+    roughness: 0.93,
+    metalness: 0.0,
+    specularIntensity: 0.24,
+    sheen: 0.14,
+    sheenRoughness: 0.88,
+    normalScale: new THREE.Vector2(1.32, 1.32),
+    envMapIntensity: 0.44,
+  }, tex.workbenchWood));
+  const benchWoodMat = trackMat(makeMat({
+    color: 0xe0d2bc,
+    roughness: 0.68,
+    metalness: 0.0,
+    ior: 1.48,
+    clearcoat: 0.38,
+    clearcoatRoughness: 0.34,
+    normalScale: new THREE.Vector2(1.3, 1.3),
+    envMapIntensity: 0.94,
+  }, tex.workbenchWood));
+  const gunmetalMat = trackMat(new THREE.MeshPhysicalMaterial({
+    color: 0x26292b,
+    roughness: 0.28,
+    metalness: 0.92,
+    anisotropy: 0.45,
+    clearcoat: 0.22,
+    clearcoatRoughness: 0.22,
+    envMapIntensity: 1.45,
+  }));
+  const chromeMat = trackMat(new THREE.MeshPhysicalMaterial({
+    color: 0xd0d5d8,
+    roughness: 0.08,
+    metalness: 1.0,
+    envMapIntensity: 1.9,
+  }));
+  const darkIronMat = trackMat(makeMat({
+    color: 0x45494b,
+    roughness: 0.56,
+    metalness: 0.84,
+    normalScale: new THREE.Vector2(1.05, 1.05),
+    envMapIntensity: 1.15,
+  }, tex.galvanizedSteel));
+  const redValveMat = trackMat(new THREE.MeshPhysicalMaterial({
+    color: 0x98291f,
+    roughness: 0.34,
+    metalness: 0.25,
+    clearcoat: 0.84,
+    clearcoatRoughness: 0.16,
+    envMapIntensity: 1.35,
+  }));
+  const bakeliteMat = trackMat(new THREE.MeshPhysicalMaterial({
+    color: 0x7c341d,
+    roughness: 0.32,
+    metalness: 0.0,
+    ior: 1.62,
+    clearcoat: 0.74,
+    clearcoatRoughness: 0.18,
+    envMapIntensity: 1.25,
+  }));
+  const enamelWhiteMat = trackMat(new THREE.MeshPhysicalMaterial({
+    color: 0xd6d2c8,
+    roughness: 0.22,
+    metalness: 0.04,
+    ior: 1.56,
+    clearcoat: 0.92,
+    clearcoatRoughness: 0.12,
+    envMapIntensity: 1.42,
+  }));
+  const hazardMat = trackMat(new THREE.MeshPhysicalMaterial({
+    map: tex.hazardStripeMap,
+    roughness: 0.62,
+    metalness: 0.1,
+    clearcoat: 0.24,
+    clearcoatRoughness: 0.42,
+    envMapIntensity: 0.85,
+  }));
+  const medTileMat = trackMat(makeMat({
+    color: 0xe4e8e2,
+    roughness: 0.46,
+    metalness: 0.0,
+    ior: 1.54,
+    clearcoat: 0.92,
+    clearcoatRoughness: 0.14,
+    normalScale: new THREE.Vector2(1.22, 1.22),
+    envMapIntensity: 1.48,
+  }, tex.medTile));
+  const rubberDarkMat = trackMat(new THREE.MeshPhysicalMaterial({
+    color: 0x1e2021,
+    roughness: 0.94,
+    metalness: 0.0,
+    specularIntensity: 0.18,
+    envMapIntensity: 0.34,
+  }));
+  const rubberGreyMat = trackMat(new THREE.MeshPhysicalMaterial({
+    color: 0x6f7169,
+    roughness: 0.92,
+    metalness: 0.0,
+    specularIntensity: 0.2,
+    envMapIntensity: 0.38,
+  }));
+  const brassMat = trackMat(new THREE.MeshPhysicalMaterial({
+    color: 0xc2974a,
+    roughness: 0.24,
+    metalness: 0.95,
+    anisotropy: 0.4,
+    envMapIntensity: 1.62,
+  }));
+  const toolboxBlueMat = trackMat(new THREE.MeshPhysicalMaterial({
+    color: 0x355874,
+    roughness: 0.32,
+    metalness: 0.45,
+    clearcoat: 0.82,
+    clearcoatRoughness: 0.16,
+    envMapIntensity: 1.38,
+  }));
 
   const lootMats: Record<string, THREE.Material> = {
     gunmetal: gunmetalMat,
@@ -506,17 +708,21 @@ export function buildHideoutScene(tex: TextureLibrary, physics: BunkerPhysics): 
   floor.receiveShadow = true;
   root.add(floor);
 
-  // Subtle wet puddle reflecting overhead warm/cool lights
+  // Subtle wet oil-sheen puddle reflecting windows, brick, teal walls & overhead lights
   const puddleMat = trackMat(
     new THREE.MeshPhysicalMaterial({
-      color: 0x1b2021,
-      roughness: 0.06,
-      metalness: 0.15,
+      color: 0x161c1d,
+      roughness: 0.03,
+      metalness: 0.12,
+      ior: 1.333,
       clearcoat: 1.0,
-      clearcoatRoughness: 0.04,
+      clearcoatRoughness: 0.02,
+      iridescence: 0.32,
+      iridescenceIOR: 1.38,
+      envMapIntensity: 1.85,
       transparent: true,
       alphaMap: tex.puddleAlphaMap,
-      opacity: 0.72,
+      opacity: 0.74,
       depthWrite: false,
       polygonOffset: true,
       polygonOffsetFactor: -2,
@@ -539,45 +745,45 @@ export function buildHideoutScene(tex: TextureLibrary, physics: BunkerPhysics): 
   ceiling.position.y = H;
   root.add(ceiling);
 
-  // Perimeter walls
-  const northWall = new THREE.Mesh(new THREE.BoxGeometry(W, H, 0.35), wallMat);
+  // Perimeter walls (world-space 1:1 UV density so every wall and lintel stays sharp and unstretched)
+  const northWall = new THREE.Mesh(applyWallBoxUVs(new THREE.BoxGeometry(W, H, 0.35), W, H, 0.35, H * 0.5, 3.8, H, 0), wallMat);
   northWall.position.set(0, H * 0.5, -D * 0.5);
   northWall.receiveShadow = true;
   root.add(northWall);
 
   // Segmented South wall leaving open doorway at x ∈ [2.5, 5.7], y ∈ [0, 2.9] into the Parkour Training Wing
-  const southWallWest = new THREE.Mesh(new THREE.BoxGeometry(14.5, H, 0.35), wallMat);
+  const southWallWest = new THREE.Mesh(applyWallBoxUVs(new THREE.BoxGeometry(14.5, H, 0.35), 14.5, H, 0.35, H * 0.5, 3.8, H, 1.2), wallMat);
   southWallWest.position.set(-4.75, H * 0.5, D * 0.5);
   southWallWest.receiveShadow = true;
   root.add(southWallWest);
 
-  const southWallEast = new THREE.Mesh(new THREE.BoxGeometry(6.3, H, 0.35), wallMat);
+  const southWallEast = new THREE.Mesh(applyWallBoxUVs(new THREE.BoxGeometry(6.3, H, 0.35), 6.3, H, 0.35, H * 0.5, 3.8, H, 18.9), wallMat);
   southWallEast.position.set(8.85, H * 0.5, D * 0.5);
   southWallEast.receiveShadow = true;
   root.add(southWallEast);
 
-  const southWallLintel = new THREE.Mesh(new THREE.BoxGeometry(3.2, 0.9, 0.35), wallMat);
+  const southWallLintel = new THREE.Mesh(applyWallBoxUVs(new THREE.BoxGeometry(3.2, 0.9, 0.35), 3.2, 0.9, 0.35, 3.35, 3.8, H, 15.7), wallMat);
   southWallLintel.position.set(4.1, 3.35, D * 0.5);
   southWallLintel.receiveShadow = true;
   root.add(southWallLintel);
 
-  const westWall = new THREE.Mesh(new THREE.BoxGeometry(0.35, H, D), wallMat);
+  const westWall = new THREE.Mesh(applyWallBoxUVs(new THREE.BoxGeometry(0.35, H, D), 0.35, H, D, H * 0.5, 3.8, H, 2.3), wallMat);
   westWall.position.set(-W * 0.5, H * 0.5, 0);
   westWall.receiveShadow = true;
   root.add(westWall);
 
   // Segmented East wall leaving open doorway at z ∈ [-7.4, -3.8], y ∈ [0, 2.8] into the Shooting Range
-  const eastWallSouth = new THREE.Mesh(new THREE.BoxGeometry(0.35, H, 12.8), wallMat);
+  const eastWallSouth = new THREE.Mesh(applyWallBoxUVs(new THREE.BoxGeometry(0.35, H, 12.8), 0.35, H, 12.8, H * 0.5, 3.8, H, 5.2), wallMat);
   eastWallSouth.position.set(W * 0.5, H * 0.5, 2.6);
   eastWallSouth.receiveShadow = true;
   root.add(eastWallSouth);
 
-  const eastWallNorth = new THREE.Mesh(new THREE.BoxGeometry(0.35, H, 1.6), wallMat);
+  const eastWallNorth = new THREE.Mesh(applyWallBoxUVs(new THREE.BoxGeometry(0.35, H, 1.6), 0.35, H, 1.6, H * 0.5, 3.8, H, 0), wallMat);
   eastWallNorth.position.set(W * 0.5, H * 0.5, -8.2);
   eastWallNorth.receiveShadow = true;
   root.add(eastWallNorth);
 
-  const eastWallLintel = new THREE.Mesh(new THREE.BoxGeometry(0.35, 1.0, 3.6), wallMat);
+  const eastWallLintel = new THREE.Mesh(applyWallBoxUVs(new THREE.BoxGeometry(0.35, 1.0, 3.6), 0.35, 1.0, 3.6, 3.3, 3.8, H, 1.6), wallMat);
   eastWallLintel.position.set(W * 0.5, 3.3, -5.6);
   eastWallLintel.receiveShadow = true;
   root.add(eastWallLintel);
@@ -603,9 +809,10 @@ export function buildHideoutScene(tex: TextureLibrary, physics: BunkerPhysics): 
   pSouth.position.z = D * 0.5 - 0.04;
   root.add(pSouth);
 
-  // Ceiling concrete structural I-beams
+  // Ceiling concrete structural I-beams (1:1 world-space UVs — zero horizontal barcode stretching!)
   for (const bz of [-6, -3, 0, 3, 6]) {
-    const beam = new THREE.Mesh(new THREE.BoxGeometry(W, 0.32, 0.34), ceilMat);
+    const beamGeo = applyWallBoxUVs(new THREE.BoxGeometry(W, 0.32, 0.34), W, 0.32, 0.34, H - 0.16, 3.8, 3.8, bz * 0.7);
+    const beam = new THREE.Mesh(beamGeo, pillarMat);
     beam.position.set(0, H - 0.16, bz);
     beam.castShadow = true;
     beam.receiveShadow = true;
@@ -701,17 +908,20 @@ export function buildHideoutScene(tex: TextureLibrary, physics: BunkerPhysics): 
       map: tex.daylightWindowMap,
       emissiveMap: tex.daylightWindowMap,
       emissive: 0xeaf4ff,
-      emissiveIntensity: 1.95,
+      emissiveIntensity: 1.45,
       roughness: 0.18,
     }),
   );
   const windowVolSpecs: WindowVolumetricSpec[] = [];
   const daylightWindows: BuiltHideout['daylightWindows'] = [];
   const radiatorMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: 0xc8c0ae,
-      roughness: 0.62,
-      metalness: 0.42,
+    new THREE.MeshPhysicalMaterial({
+      color: 0xd0c9ba,
+      roughness: 0.36,
+      metalness: 0.18,
+      clearcoat: 0.72,
+      clearcoatRoughness: 0.2,
+      envMapIntensity: 1.25,
     }),
   );
   const cardboardMat = trackMat(
@@ -774,9 +984,9 @@ export function buildHideoutScene(tex: TextureLibrary, physics: BunkerPhysics): 
       isHero: castShadow,
     });
 
-    // Real physical daylight pouring inward & down from the window pane
-    const winSpot = new THREE.SpotLight(0xfffbf4, castShadow ? 128 : 56, 20, Math.PI / 3.1, 0.68, 1.85);
-    winSpot.position.set(0, 0.12, 0.42);
+    // Focused directional daylight beam pouring through each window pane onto floor & props
+    const winSpot = new THREE.SpotLight(0xfffbf4, castShadow ? 145 : 68, 22, Math.PI / 3.8, 0.48, 1.75);
+    winSpot.position.set(0, 0.04, 0.56);
     const winTarget = new THREE.Object3D();
     winTarget.position.set(0, -2.75, 5.4);
     wg.add(winTarget);
@@ -785,23 +995,23 @@ export function buildHideoutScene(tex: TextureLibrary, physics: BunkerPhysics): 
       winSpot.castShadow = true;
       winSpot.shadow.mapSize.set(1024, 1024);
       winSpot.shadow.camera.near = 0.4;
-      winSpot.shadow.camera.far = 20;
-      winSpot.shadow.radius = 2.8;
-      winSpot.shadow.bias = -0.00045;
-      winSpot.shadow.normalBias = 0.022;
+      winSpot.shadow.camera.far = 22;
+      winSpot.shadow.radius = 2.4;
+      winSpot.shadow.bias = -0.0007;
+      winSpot.shadow.normalBias = 0.028;
     }
     wg.add(winSpot);
 
-    // Restrained local skylight bounce right inside alcove (won't wash out real cast shadows!)
-    const winBounce = new THREE.PointLight(0xdce8f2, 9.5, 8.5, 2.2);
-    winBounce.position.set(0, -0.05, 0.85);
+    // Local skylight bounce positioned deeper & lower inside the room so it never blows out the window wall or ceiling beams
+    const winBounce = new THREE.PointLight(0xdce8f2, 3.8, 7.2, 2.2);
+    winBounce.position.set(0, -0.45, 1.45);
     wg.add(winBounce);
 
     daylightWindows.push({
       spot: winSpot,
-      baseSpotIntensity: castShadow ? 128 : 56,
+      baseSpotIntensity: castShadow ? 145 : 68,
       bounce: winBounce,
-      baseBounceIntensity: 9.5,
+      baseBounceIntensity: 3.8,
       target: winTarget,
     });
 
@@ -961,7 +1171,16 @@ export function buildHideoutScene(tex: TextureLibrary, physics: BunkerPhysics): 
   const restGroup = new THREE.Group();
   const rug = new THREE.Mesh(
     new THREE.PlaneGeometry(3.4, 2.5),
-    trackMat(new THREE.MeshStandardMaterial({ map: tex.rugMap, roughness: 0.96, metalness: 0.02 })),
+    trackMat(new THREE.MeshPhysicalMaterial({
+      map: tex.rugMap,
+      roughness: 0.96,
+      metalness: 0.0,
+      sheen: 0.68,
+      sheenRoughness: 0.85,
+      sheenColor: new THREE.Color(0x9a6d56),
+      specularIntensity: 0.15,
+      envMapIntensity: 0.35,
+    })),
   );
   rug.rotation.x = -Math.PI / 2;
   rug.position.set(0, 0.018, 0.5);
@@ -1028,7 +1247,7 @@ export function buildHideoutScene(tex: TextureLibrary, physics: BunkerPhysics): 
   heaterCoils.position.set(1.23, 0.19, 0.8);
   heaterCoils.rotation.y = Math.PI - 0.6;
   restGroup.add(heaterCoils);
-  const heaterLight = new THREE.PointLight(0xff7433, 1.6, 5.2, 2);
+  const heaterLight = new THREE.PointLight(0xff7433, 2.4, 5.8, 2);
   heaterLight.position.set(1.1, 0.38, 0.72);
   restGroup.add(heaterLight);
   physics.addStaticBox('rest_heater', 1.3, 0.9, 0.42, 0.22, 0.34, 0.17, -0.6);
@@ -1089,17 +1308,17 @@ export function buildHideoutScene(tex: TextureLibrary, physics: BunkerPhysics): 
     bulb.position.set(lx, ly - 0.02, lz);
     root.add(bulb);
 
-    const light = new THREE.PointLight(color, idx === 0 ? 14.0 : 9.8, 13.0, 2.0);
+    const baseI = idx === 0 ? 14.5 : 10.2;
+    const light = new THREE.PointLight(color, baseI, 14.0, 2.0);
     light.position.set(lx, ly - 0.12, lz);
     // Single key ceiling shadow caster for performance + crisp mood
     if (idx === 0) {
       light.castShadow = true;
       light.shadow.mapSize.set(1024, 1024);
-      light.shadow.bias = -0.001;
-      light.shadow.normalBias = 0.028;
+      light.shadow.bias = -0.0008;
+      light.shadow.normalBias = 0.026;
     }
     root.add(light);
-    const baseI = idx === 0 ? 14.0 : 9.8;
     lampLights.push({ light, bulbMat, baseIntensity: baseI, flickerSeed: idx * 3.7 + 1.1 });
     lampVolSpecs.push({ position: new THREE.Vector3(lx, ly - 0.02, lz), color, baseIntensity: baseI });
 
@@ -1237,10 +1456,10 @@ export function buildHideoutScene(tex: TextureLibrary, physics: BunkerPhysics): 
   rack1.position.set(-11.2, 0, -1.6);
   rack1.rotation.y = Math.PI / 2;
   stashL1.add(rack1);
-  const sCrate1 = buildCrate(0.88, 0.56, 0.58, crateMat, darkIronMat);
+  const sCrate1 = buildCrate(0.88, 0.56, 0.58, crateMat, darkIronMat, crateLidMat);
   sCrate1.position.set(-10.8, 0.28, 1.2);
   stashL1.add(sCrate1);
-  const sCrate2 = buildCrate(0.68, 0.44, 0.52, crateMat, darkIronMat);
+  const sCrate2 = buildCrate(0.68, 0.44, 0.52, crateMat, darkIronMat, crateLidMat);
   sCrate2.position.set(-10.75, 0.8, 1.18);
   sCrate2.rotation.y = 0.22;
   stashL1.add(sCrate2);
@@ -1694,7 +1913,7 @@ export function buildHideoutScene(tex: TextureLibrary, physics: BunkerPhysics): 
   spawnProp(
     'prop_crate_1',
     'Fa lőszeres láda',
-    buildCrate(0.76, 0.44, 0.52, crateMat, darkIronMat),
+    buildCrate(0.76, 0.44, 0.52, crateMat, darkIronMat, crateLidMat),
     [-2.4, 0.22, -4.6],
     [{ kind: 'box', width: 0.78, height: 0.472, depth: 0.54, offset: [0, 0.016, 0] }],
     6.5,
@@ -1703,7 +1922,7 @@ export function buildHideoutScene(tex: TextureLibrary, physics: BunkerPhysics): 
   spawnProp(
     'prop_crate_2',
     'Katonai szállítóláda',
-    buildCrate(0.64, 0.4, 0.46, crateMat, darkIronMat),
+    buildCrate(0.64, 0.4, 0.46, crateMat, darkIronMat, crateLidMat),
     [-2.35, 0.67, -4.6],
     [{ kind: 'box', width: 0.66, height: 0.432, depth: 0.48, offset: [0, 0.016, 0] }],
     5.0,
@@ -1712,7 +1931,7 @@ export function buildHideoutScene(tex: TextureLibrary, physics: BunkerPhysics): 
   spawnProp(
     'prop_crate_3',
     'Kis fa láda',
-    buildCrate(0.54, 0.34, 0.4, crateMat, darkIronMat),
+    buildCrate(0.54, 0.34, 0.4, crateMat, darkIronMat, crateLidMat),
     [3.1, 0.17, -4.8],
     [{ kind: 'box', width: 0.56, height: 0.372, depth: 0.42, offset: [0, 0.016, 0] }],
     3.8,
@@ -1721,7 +1940,7 @@ export function buildHideoutScene(tex: TextureLibrary, physics: BunkerPhysics): 
   spawnProp(
     'prop_crate_4',
     'Csomag láda',
-    buildCrate(0.58, 0.36, 0.44, crateMat, darkIronMat),
+    buildCrate(0.58, 0.36, 0.44, crateMat, darkIronMat, crateLidMat),
     [-2.6, 0.18, 2.4],
     [{ kind: 'box', width: 0.6, height: 0.392, depth: 0.46, offset: [0, 0.016, 0] }],
     4.4,
@@ -1841,6 +2060,42 @@ export function buildHideoutScene(tex: TextureLibrary, physics: BunkerPhysics): 
     updateStashVisuals(stash, levels.stash);
   };
 
+  // ================= 7. MULTI-SURFACE COLORED GLOBAL ILLUMINATION BOUNCE RIG =================
+  // Simulates indirect radiosity color bleeding from real bunker surfaces (no flat ambient wash!)
+  const giBounceLights: BuiltHideout['giBounceLights'] = [];
+  const addGiBounce = (
+    x: number,
+    y: number,
+    z: number,
+    color: number,
+    intensity: number,
+    distance: number,
+    driver: 'daylight' | 'lamp' | 'static',
+    syncTodColor = false,
+  ) => {
+    const l = new THREE.PointLight(color, intensity, distance, 2.0);
+    l.position.set(x, y, z);
+    root.add(l);
+    giBounceLights.push({ light: l, baseIntensity: intensity, driver, syncTodColor });
+  };
+  // Terracotta red brick partition wall bleeding warm color onto floor, crates & nearby plaster
+  addGiBounce(-7.8, 1.35, 2.75, 0xd45834, 4.4, 8.2, 'daylight');
+  addGiBounce(-9.2, 1.35, 4.95, 0xd05330, 3.6, 7.2, 'lamp');
+  // Soviet teal oil-paint dado bouncing cool cyan-teal light onto concrete floor & white radiators
+  addGiBounce(-5.2, 0.95, -7.85, 0x3fa098, 3.4, 7.8, 'daylight');
+  addGiBounce(4.6, 0.95, -7.85, 0x3fa098, 3.4, 7.8, 'daylight');
+  addGiBounce(-10.8, 0.95, -2.5, 0x3c968f, 2.8, 6.8, 'daylight');
+  addGiBounce(10.8, 0.95, 1.6, 0x3c968f, 2.8, 6.8, 'daylight');
+  // Glazed green-white ceramic medical tiles bouncing cool sage-mint upward onto lower walls & cart
+  addGiBounce(8.8, 0.85, 6.2, 0x9bd6bb, 3.8, 8.0, 'lamp');
+  // Illuminated green Soviet exit sign spilling soft emerald light onto door lintel & frame
+  addGiBounce(0, 2.95, -8.1, 0x4fd47a, 2.6, 5.2, 'lamp');
+  // Cold sky slit under steel security door spilling icy blue bounce across floor threshold
+  addGiBounce(0, 0.28, -7.8, 0x72b0e0, 2.1, 4.6, 'static');
+  // Sunlit concrete floor -> ceiling beam indirect up-bounce (dynamically tracks Time of Day!)
+  addGiBounce(-5.0, 1.65, -4.6, 0xdce8f2, 5.2, 11.5, 'daylight', true);
+  addGiBounce(4.8, 1.65, -4.6, 0xdce8f2, 5.2, 11.5, 'daylight', true);
+
   return {
     root,
     stations,
@@ -1859,6 +2114,7 @@ export function buildHideoutScene(tex: TextureLibrary, physics: BunkerPhysics): 
     heaterGlow,
     windowGlassMat,
     daylightWindows,
+    giBounceLights,
     applyStationLevels,
     updateStashVisuals,
     dispose() {

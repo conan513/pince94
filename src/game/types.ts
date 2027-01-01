@@ -122,12 +122,15 @@ export interface GraphicsSettings {
   bodycamOptics?: number; // 0..1 (fisheye distortion, edge CA, lens housing)
   motionBlur?: boolean; // directional/radial camera turn & sprint motion blur
   lensEffects?: boolean; // dynamic ISO noise, halation, glass dust & muzzle blowout
+  lensDirt?: number; // 0..1 (protective glass smudges, droplets, scratches, dust)
+  lensFlare?: number; // 0..1 (optical ghosts, anamorphic streak, bright glare veil)
   contrast?: number; // 0.8..1.6 (filmic S-curve contrast)
   eyeAdaptation?: boolean; // dynamic auto-exposure / eye adaptation
   ssaoEnabled?: boolean; // screen-space ambient occlusion
   timeOfDayMode?: 'realtime' | 'cycle' | 'manual';
   timeOfDayHour?: number; // 0..24
   timeCycleSpeed?: number; // game hours per real second when mode === 'cycle'
+  texturePack?: 'modernarch' | 'procedural';
 }
 
 export type ActivePanel =

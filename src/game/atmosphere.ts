@@ -204,7 +204,7 @@ export function buildBunkerAtmosphere(
     baseHeight: number;
   }[] = [];
 
-  const beamGeo = track(new THREE.CylinderGeometry(0.5, 1.48, 1.0, 28, 1, true));
+  const beamGeo = track(new THREE.CylinderGeometry(0.46, 1.32, 1.0, 28, 1, true));
   beamGeo.translate(0, -0.5, 0);
 
   const barSheetGeo = track(new THREE.PlaneGeometry(1.0, 1.0, 1, 1));
@@ -219,7 +219,7 @@ export function buildBunkerAtmosphere(
     wg.rotation.y = win.rotY;
 
     const targetVec = new THREE.Vector3(0, -2.75, 5.4);
-    const beamLen = 5.45;
+    const beamLen = 6.2;
     const beamDir = targetVec.clone().normalize();
     const beamQuat = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, -1, 0), beamDir);
 
@@ -228,8 +228,8 @@ export function buildBunkerAtmosphere(
         uniforms: {
           uTime: { value: 0 },
           uHaze: { value: 1.0 },
-          uOpacity: { value: win.isHero ? 0.24 : 0.175 },
-          uColor: { value: new THREE.Color(0xdbe5ef) },
+          uOpacity: { value: win.isHero ? 0.34 : 0.24 },
+          uColor: { value: new THREE.Color(0xdbe8f5) },
           uSeed: { value: i * 4.31 + 1.2 },
           uCameraPos: { value: new THREE.Vector3() },
         },
@@ -259,28 +259,34 @@ export function buildBunkerAtmosphere(
 
           void main() {
             float along = 1.0 - vUv.y;
-            float entryFade = smoothstep(0.0, 0.14, along);
-            float distFade = pow(clamp(1.0 - along, 0.0, 1.0), 1.65);
+            // Tight entry fade so shafts visually erupt straight from the window glass pane!
+            float entryFade = smoothstep(0.0, 0.045, along);
+            float distFade = pow(clamp(1.0 - along, 0.0, 1.0), 1.48);
 
             vec3 V = normalize(uCameraPos - vWorldPos);
             vec3 N = normalize(vWorldNormal);
             float ndv = abs(dot(N, V));
-            float edgeFade = pow(clamp(ndv, 0.0, 1.0), 1.75);
+            float edgeFade = pow(clamp(ndv, 0.0, 1.0), 1.65);
 
-            float camFade = smoothstep(0.55, 2.35, length(uCameraPos - vWorldPos));
+            float camFade = smoothstep(0.45, 2.0, length(uCameraPos - vWorldPos));
+
+            // Keep soft clip ONLY against the ceiling beams and adjacent red brick partition wall
+            float ceilClip = smoothstep(3.52, 3.08, vWorldPos.y);
+            float brickFade = vWorldPos.x < -5.8 ? smoothstep(3.75, 2.75, vWorldPos.z) : 1.0;
+            float floorFade = smoothstep(-0.08, 0.35, vWorldPos.y);
+            float roomClip = ceilClip * brickFade * floorFade;
 
             vec2 nUv1 = vec2(vUv.x * 4.5 + uTime * 0.035 + uSeed, along * 3.1 - uTime * 0.055);
             vec2 nUv2 = vec2(vUv.x * 8.2 - uTime * 0.022 + uSeed * 1.7, along * 5.2 + uTime * 0.028);
             float wisp = fbm3(nUv1) * 0.65 + fbm3(nUv2) * 0.35;
-            float dustMod = mix(0.62, 1.48, wisp);
+            float dustMod = mix(0.68, 1.52, wisp);
 
-            float barStreak = 0.76 + 0.24 * sin(vUv.x * 44.0 + uSeed);
-            float floorFade = smoothstep(-0.08, 0.42, vWorldPos.y);
-
-            float alpha = entryFade * distFade * edgeFade * camFade * floorFade * dustMod * barStreak;
+            // Crisp iron-bar ray striations visible inside the dusty air
+            float barStreak = 0.68 + 0.32 * sin(vUv.x * 44.0 + uSeed);
+            float alpha = entryFade * distFade * edgeFade * camFade * roomClip * dustMod * barStreak;
             alpha *= uOpacity * uHaze;
 
-            vec3 col = mix(uColor, uColor * 1.18 + vec3(0.05), pow(1.0 - along, 2.4) * 0.42);
+            vec3 col = mix(uColor, uColor * 1.18 + vec3(0.05), pow(1.0 - along, 2.2) * 0.45);
             gl_FragColor = vec4(col * alpha, alpha);
           }
         `,
@@ -303,7 +309,7 @@ export function buildBunkerAtmosphere(
     coreMat.uniforms = {
       uTime: shaftMat.uniforms.uTime,
       uHaze: shaftMat.uniforms.uHaze,
-      uOpacity: { value: win.isHero ? 0.20 : 0.14 },
+      uOpacity: { value: win.isHero ? 0.26 : 0.18 },
       uColor: { value: new THREE.Color(0xeef4fa) },
       uSeed: { value: i * 7.1 + 3.4 },
       uCameraPos: shaftMat.uniforms.uCameraPos,
@@ -321,8 +327,8 @@ export function buildBunkerAtmosphere(
         uniforms: {
           uTime: shaftMat.uniforms.uTime,
           uHaze: shaftMat.uniforms.uHaze,
-          uOpacity: { value: win.isHero ? 0.20 : 0.13 },
-          uColor: { value: new THREE.Color(0xdde6f0) },
+          uOpacity: { value: win.isHero ? 0.26 : 0.17 },
+          uColor: { value: new THREE.Color(0xe0ecf7) },
           uSeed: { value: i * 2.9 },
           uCameraPos: shaftMat.uniforms.uCameraPos,
         },
@@ -352,21 +358,27 @@ export function buildBunkerAtmosphere(
 
           void main() {
             float along = 1.0 - vUv.y;
-            float sideMask = smoothstep(0.0, 0.22, vUv.x) * smoothstep(1.0, 0.78, vUv.x);
-            float entryFade = smoothstep(0.0, 0.09, along);
-            float distFade = pow(clamp(1.0 - along, 0.0, 1.0), 1.85);
+            float sideMask = smoothstep(0.0, 0.24, vUv.x) * smoothstep(1.0, 0.76, vUv.x);
+            float entryFade = smoothstep(0.0, 0.05, along);
+            float distFade = pow(clamp(1.0 - along, 0.0, 1.0), 1.65);
             float floorFade = smoothstep(-0.05, 0.35, vWorldPos.y);
+
+            // Prevent flat god-ray sheets from slicing hard through brick wall or ceiling beams!
+            float ceilClip = smoothstep(3.48, 3.04, vWorldPos.y);
+            float brickFade = vWorldPos.x < -5.8 ? smoothstep(3.75, 2.7, vWorldPos.z) : 1.0;
+            float roomClip = ceilClip * brickFade * floorFade;
 
             vec3 V = normalize(uCameraPos - vWorldPos);
             float viewFade = smoothstep(0.08, 0.42, abs(dot(normalize(vWorldNormal), V)));
-            float camFade = smoothstep(0.55, 2.2, length(uCameraPos - vWorldPos));
+            float camFade = smoothstep(0.55, 2.1, length(uCameraPos - vWorldPos));
 
-            float bars = smoothstep(-0.35, 0.45, sin(vUv.x * 7.0 * 6.2831853 + 1.57));
-            float barMul = mix(0.28, 1.15, bars);
+            // Clear distinct window-bar god-ray bands pouring diagonally into the room
+            float bars = smoothstep(-0.22, 0.38, sin(vUv.x * 7.0 * 6.2831853 + 1.57));
+            float barMul = mix(0.22, 1.24, bars);
 
             float wisp = fbm3(vec2(vUv.x * 3.8 + uTime * 0.04 + uSeed, along * 2.8 - uTime * 0.06));
-            float alpha = sideMask * entryFade * distFade * floorFade * viewFade * camFade * barMul;
-            alpha *= mix(0.55, 1.45, wisp) * uOpacity * uHaze;
+            float alpha = sideMask * entryFade * distFade * roomClip * viewFade * camFade * barMul;
+            alpha *= mix(0.62, 1.5, wisp) * uOpacity * uHaze;
 
             vec3 col = uColor;
             gl_FragColor = vec4(col * alpha, alpha);
@@ -411,14 +423,17 @@ export function buildBunkerAtmosphere(
         uniforms: {
           uTime: { value: 0 },
           uHaze: { value: 1.0 },
-          uOpacity: { value: win.isHero ? 0.16 : 0.11 },
-          uColor: { value: new THREE.Color(0xe0eaf5) },
+          uOpacity: { value: win.isHero ? 0.14 : 0.095 },
+          uColor: { value: new THREE.Color(0xe4effa) },
         },
         vertexShader: /* glsl */ `
           varying vec2 vUv;
+          varying vec3 vWorldPos;
           void main() {
             vUv = uv;
-            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+            vec4 wp = modelMatrix * vec4(position, 1.0);
+            vWorldPos = wp.xyz;
+            gl_Position = projectionMatrix * viewMatrix * wp;
           }
         `,
         fragmentShader: /* glsl */ `
@@ -427,13 +442,16 @@ export function buildBunkerAtmosphere(
           uniform float uOpacity;
           uniform vec3 uColor;
           varying vec2 vUv;
+          varying vec3 vWorldPos;
           ${SHARED_NOISE_GLSL}
           void main() {
             vec2 p = vUv * 2.0 - 1.0;
             float r = length(p);
-            float soft = pow(clamp(1.0 - r, 0.0, 1.0), 2.3);
-            float wisp = 0.8 + 0.2 * fbm3(vUv * 3.0 + vec2(uTime * 0.02, -uTime * 0.03));
-            float a = soft * wisp * uOpacity * uHaze;
+            float soft = pow(clamp(1.0 - r, 0.0, 1.0), 2.5);
+            float wisp = 0.85 + 0.15 * fbm3(vUv * 3.0 + vec2(uTime * 0.02, -uTime * 0.03));
+            float ceilClip = smoothstep(3.52, 3.08, vWorldPos.y);
+            float brickFade = vWorldPos.x < -5.8 ? smoothstep(3.75, 2.85, vWorldPos.z) : 1.0;
+            float a = soft * wisp * ceilClip * brickFade * uOpacity * uHaze;
             gl_FragColor = vec4(uColor * a, a);
           }
         `,
@@ -446,8 +464,8 @@ export function buildBunkerAtmosphere(
     haloMats.push(haloMat);
 
     const haloMesh = new THREE.Mesh(haloGeo, haloMat);
-    haloMesh.position.set(0, 0.0, 0.24);
-    haloMesh.scale.set(win.width * 1.9, win.height * 2.35, 1);
+    haloMesh.position.set(0, 0.0, 0.22);
+    haloMesh.scale.set(win.width * 1.42, win.height * 1.54, 1);
     haloMesh.renderOrder = 5;
     wg.add(haloMesh);
 
@@ -1045,9 +1063,9 @@ export function buildBunkerAtmosphere(
 
     for (let i = 0; i < beamEntries.length; i++) {
       const e = beamEntries[i];
-      const baseBeamOp = e.isHero ? 0.135 : 0.095;
-      const baseCoreOp = e.isHero ? 0.105 : 0.072;
-      const baseBarOp = e.isHero ? 0.12 : 0.078;
+      const baseBeamOp = e.isHero ? 0.30 : 0.21;
+      const baseCoreOp = e.isHero ? 0.22 : 0.15;
+      const baseBarOp = e.isHero ? 0.24 : 0.16;
 
       shaftMats[i].uniforms.uTime.value = s.time;
       shaftMats[i].uniforms.uHaze.value = hazeFactor;
@@ -1078,7 +1096,7 @@ export function buildBunkerAtmosphere(
       haloMats[i].uniforms.uTime.value = s.time;
       haloMats[i].uniforms.uHaze.value = hazeFactor;
       haloMats[i].uniforms.uColor.value.copy(s.daylightShaftColor);
-      haloMats[i].uniforms.uOpacity.value = (beamEntries[i]?.isHero ? 0.16 : 0.11) * dayScale;
+      haloMats[i].uniforms.uOpacity.value = (beamEntries[i]?.isHero ? 0.22 : 0.15) * dayScale;
     }
     for (let i = 0; i < lampConeMats.length; i++) {
       const lm = lampConeMats[i];

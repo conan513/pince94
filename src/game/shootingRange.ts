@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { BunkerPhysics } from './physics';
-import { TextureLibrary } from './textures';
+import { applyWallBoxUVs, TextureLibrary } from './textures';
 import { RangeHudStats } from './types';
 
 export interface RangeTargetMeta {
@@ -161,22 +161,22 @@ export function buildShootingRange(
   rangeCeil.position.set(midX, H, midZ);
   root.add(rangeCeil);
 
-  // North, South, and East Backstop walls
-  const nWall = new THREE.Mesh(new THREE.BoxGeometry(lenX + 0.4, H, 0.3), sharedMats.wallMat);
+  // North, South, and East Backstop walls (1:1 world-space UVs)
+  const nWall = new THREE.Mesh(applyWallBoxUVs(new THREE.BoxGeometry(lenX + 0.4, H, 0.3), lenX + 0.4, H, 0.3, H * 0.5, 3.8, H, 0.8), sharedMats.wallMat);
   nWall.position.set(midX, H * 0.5, zMin - 0.15);
   nWall.receiveShadow = true;
   root.add(nWall);
   shootables.push(nWall);
   physics.addStaticBox('range_wall_n', midX, zMin - 0.15, lenX + 0.4, 0.3, H, H * 0.5);
 
-  const sWall = new THREE.Mesh(new THREE.BoxGeometry(lenX + 0.4, H, 0.3), sharedMats.wallMat);
+  const sWall = new THREE.Mesh(applyWallBoxUVs(new THREE.BoxGeometry(lenX + 0.4, H, 0.3), lenX + 0.4, H, 0.3, H * 0.5, 3.8, H, 2.4), sharedMats.wallMat);
   sWall.position.set(midX, H * 0.5, zMax + 0.15);
   sWall.receiveShadow = true;
   root.add(sWall);
   shootables.push(sWall);
   physics.addStaticBox('range_wall_s', midX, zMax + 0.15, lenX + 0.4, 0.3, H, H * 0.5);
 
-  const backWall = new THREE.Mesh(new THREE.BoxGeometry(0.35, H, widthZ + 0.4), sharedMats.wallMat);
+  const backWall = new THREE.Mesh(applyWallBoxUVs(new THREE.BoxGeometry(0.35, H, widthZ + 0.4), 0.35, H, widthZ + 0.4, H * 0.5, 3.8, H, 1.5), sharedMats.wallMat);
   backWall.position.set(xEnd + 0.15, H * 0.5, midZ);
   backWall.receiveShadow = true;
   root.add(backWall);
