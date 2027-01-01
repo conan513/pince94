@@ -190,29 +190,33 @@ function buildConcreteFloor(anisotropy: number): PbrTextureSet {
       let bump = 115 + (mi - 0.5) * 110 + grain * 0.9;
       let rough = 205 + (0.5 - m) * 55;
 
-      // Crisp flaking old light-grey/ochre floor paint patches
+      // Soft feathered flaking old concrete paint patches (no hard cartoon ink borders!)
       const paintMask = m * 0.65 + mi * 0.35;
-      if (paintMask > 0.59 && ck > 0.32) {
-        r = 128 + mi * 34 + grain * 0.5;
-        g = 126 + mi * 32 + grain * 0.5;
-        b = 118 + mi * 28 + grain * 0.5;
-        bump = 158 + (mi - 0.5) * 42;
-        rough = 172;
-      } else if (paintMask > 0.565 && ck > 0.32) {
-        // Dark chipped lip shadow right along peeling edge
-        r *= 0.62;
-        g *= 0.62;
-        b *= 0.6;
-        bump = 78;
+      const paintEdge = Math.max(0, Math.min(1, (paintMask - 0.54) / 0.09)) * Math.max(0, Math.min(1, (ck - 0.25) / 0.16));
+      if (paintEdge > 0.001) {
+        const s = paintEdge * paintEdge * (3 - 2 * paintEdge);
+        const pr = 114 + mi * 28 + grain * 0.5;
+        const pg = 112 + mi * 26 + grain * 0.5;
+        const pb = 106 + mi * 24 + grain * 0.5;
+        r = r + (pr - r) * s * 0.72;
+        g = g + (pg - g) * s * 0.72;
+        b = b + (pb - b) * s * 0.72;
+        bump = bump + (148 + (mi - 0.5) * 38 - bump) * s * 0.65;
+        rough = rough + (182 - rough) * s * 0.6;
+        // Very faint organic dust/chip darkening right along outer feather
+        const lip = Math.sin(s * Math.PI) * 0.09;
+        r *= 1 - lip;
+        g *= 1 - lip;
+        b *= 1 - lip;
       }
 
-      // Dark gritty damp oil/dirt troughs
-      if (m < 0.33) {
-        const d = (0.33 - m) * 2.2;
-        r -= d * 36;
-        g -= d * 34;
+      // Gritty damp oil/dirt troughs with realistic glossy concrete sheen catching window light
+      if (m < 0.38) {
+        const d = (0.38 - m) * 2.1;
+        r -= d * 34;
+        g -= d * 32;
         b -= d * 28;
-        rough -= d * 88;
+        rough -= d * 112;
       }
 
       // Mineral dirt warmth speckles
@@ -372,49 +376,24 @@ function buildBunkerWall(anisotropy: number, repeatX = 3, repeatY = 1, seed = 20
         pb -= 16 * dripFactor;
       }
 
-      // Crisp torn peeling-paint heightfield mask (strongest around dado line, baseboard, and ceiling)
+      // Natural weathered plaster/paint transition (soft organic edge, ZERO cartoon black outline!)
       const zoneBias =
-        (hasDado ? Math.exp(-Math.pow((v - 0.51) * 5.2, 2)) * 0.18 : 0.08) +
+        (hasDado ? Math.exp(-Math.pow((v - 0.51) * 5.2, 2)) * 0.16 : 0.08) +
         floorDamp * 0.22 +
         ceilDamp * 0.16;
       const peelVal = pf * 0.68 + df * 0.32 - zoneBias;
+      const rawBlend = Math.max(0, Math.min(1, (peelVal - 0.355) / 0.085));
+      const pBlend = rawBlend * rawBlend * (3 - 2 * rawBlend);
+      const lipShade = 1 - Math.sin(pBlend * Math.PI) * 0.11;
 
-      let r: number;
-      let g: number;
-      let b: number;
-      let bump: number;
-      let rough: number;
+      const expBump = 78 + df * 84 + grain;
+      const paintBump = 152 + (df - 0.5) * 42 + grain * 0.5;
 
-      if (peelVal < 0.39) {
-        // Exposed rough dark raw concrete pocket
-        r = concR;
-        g = concG;
-        b = concB;
-        bump = 65 + df * 95 + grain;
-        rough = 244;
-      } else if (peelVal < 0.422) {
-        // Crisp torn paint chip edge (dark shadow line + pale chalk lip)
-        const edgeT = (peelVal - 0.39) / 0.032;
-        if (edgeT < 0.55) {
-          r = concR * 0.58;
-          g = concG * 0.58;
-          b = concB * 0.58;
-          bump = 46;
-        } else {
-          r = pr * 1.08 + 18;
-          g = pg * 1.08 + 18;
-          b = pb * 1.08 + 16;
-          bump = 205;
-        }
-        rough = 232;
-      } else {
-        // Intact weathered paint
-        r = pr;
-        g = pg;
-        b = pb;
-        bump = 160 + (df - 0.5) * 44 + grain * 0.5;
-        rough = pRough;
-      }
+      let r = (concR + (pr - concR) * pBlend) * lipShade;
+      let g = (concG + (pg - concG) * pBlend) * lipShade;
+      let b = (concB + (pb - concB) * pBlend) * lipShade;
+      let bump = expBump + (paintBump - expBump) * pBlend - Math.sin(pBlend * Math.PI) * 18;
+      let rough = 242 + (pRough - 242) * pBlend;
 
       // Rising damp grime at bottom skirting edge
       if (floorDamp > 0) {

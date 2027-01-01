@@ -260,7 +260,7 @@ export class BunkerAudio {
     });
   }
 
-  public playGunshot(weaponId: 'makarov' | 'ak74m' | 'toz34'): void {
+  public playGunshot(weaponId: 'makarov' | 'ak74m' | 'toz34' | 'ksvk'): void {
     if (!this.ctx || !this.masterGain || !this.noiseBuffer || !this.enabled) return;
     const now = this.ctx.currentTime;
 
@@ -281,6 +281,11 @@ export class BunkerAudio {
       filter.Q.value = 0.55;
       g.gain.setValueAtTime(0.58, now);
       g.gain.exponentialRampToValueAtTime(0.001, now + 0.2);
+    } else if (weaponId === 'ksvk') {
+      filter.frequency.setValueAtTime(420, now);
+      filter.Q.value = 0.38;
+      g.gain.setValueAtTime(0.95, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.52);
     } else {
       filter.frequency.setValueAtTime(520, now);
       filter.Q.value = 0.45;
@@ -291,36 +296,306 @@ export class BunkerAudio {
     src.connect(filter);
     filter.connect(g);
     g.connect(this.masterGain);
-    src.start(now, Math.random() * 0.4, weaponId === 'toz34' ? 0.38 : 0.22);
+    src.start(now, Math.random() * 0.4, weaponId === 'ksvk' ? 0.54 : weaponId === 'toz34' ? 0.38 : 0.22);
 
     // 2. Chest-punch low thump oscillator
     const osc = this.ctx.createOscillator();
     const og = this.ctx.createGain();
     osc.type = 'triangle';
-    const f0 = weaponId === 'toz34' ? 140 : weaponId === 'ak74m' ? 185 : 230;
+    const f0 = weaponId === 'ksvk' ? 115 : weaponId === 'toz34' ? 140 : weaponId === 'ak74m' ? 185 : 230;
+    const thumpDur = weaponId === 'ksvk' ? 0.34 : weaponId === 'toz34' ? 0.18 : 0.085;
     osc.frequency.setValueAtTime(f0, now);
-    osc.frequency.exponentialRampToValueAtTime(42, now + (weaponId === 'toz34' ? 0.18 : 0.085));
-    og.gain.setValueAtTime(weaponId === 'toz34' ? 0.55 : 0.36, now);
-    og.gain.exponentialRampToValueAtTime(0.001, now + (weaponId === 'toz34' ? 0.22 : 0.1));
+    osc.frequency.exponentialRampToValueAtTime(weaponId === 'ksvk' ? 28 : 42, now + thumpDur);
+    og.gain.setValueAtTime(weaponId === 'ksvk' ? 0.78 : weaponId === 'toz34' ? 0.55 : 0.36, now);
+    og.gain.exponentialRampToValueAtTime(0.001, now + thumpDur + 0.05);
     osc.connect(og);
     og.connect(this.masterGain);
     osc.start(now);
-    osc.stop(now + 0.25);
+    osc.stop(now + thumpDur + 0.08);
+
+    // 2b. Supersonic sharp crack for 12.7mm anti-materiel rifle
+    if (weaponId === 'ksvk') {
+      const crack = this.ctx.createBufferSource();
+      crack.buffer = this.noiseBuffer;
+      const hp = this.ctx.createBiquadFilter();
+      hp.type = 'highpass';
+      hp.frequency.value = 1800;
+      const cg = this.ctx.createGain();
+      cg.gain.setValueAtTime(0.55, now);
+      cg.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
+      crack.connect(hp);
+      hp.connect(cg);
+      cg.connect(this.masterGain);
+      crack.start(now, Math.random() * 0.4, 0.11);
+    }
 
     // 3. Basement concrete echo slapback
     const echo = this.ctx.createBufferSource();
     echo.buffer = this.noiseBuffer;
     const ef = this.ctx.createBiquadFilter();
     ef.type = 'lowpass';
-    ef.frequency.value = 620;
+    ef.frequency.value = weaponId === 'ksvk' ? 480 : 620;
     const eg = this.ctx.createGain();
     eg.gain.setValueAtTime(0.0001, now);
-    eg.gain.linearRampToValueAtTime(weaponId === 'toz34' ? 0.22 : 0.13, now + 0.065);
-    eg.gain.exponentialRampToValueAtTime(0.001, now + 0.48);
+    eg.gain.linearRampToValueAtTime(weaponId === 'ksvk' ? 0.36 : weaponId === 'toz34' ? 0.22 : 0.13, now + 0.065);
+    eg.gain.exponentialRampToValueAtTime(0.001, now + (weaponId === 'ksvk' ? 0.95 : 0.48));
     echo.connect(ef);
     ef.connect(eg);
     eg.connect(this.masterGain);
-    echo.start(now + 0.04, Math.random() * 0.6, 0.46);
+    echo.start(now + 0.04, Math.random() * 0.6, weaponId === 'ksvk' ? 0.92 : 0.46);
+  }
+
+  public playBipodToggle(deployed: boolean): void {
+    if (!this.ctx || !this.masterGain || !this.enabled) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    osc.type = 'square';
+    osc.frequency.setValueAtTime(deployed ? 520 : 880, now);
+    osc.frequency.exponentialRampToValueAtTime(deployed ? 260 : 410, now + 0.06);
+    g.gain.setValueAtTime(0.12, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.08);
+    osc.connect(g);
+    g.connect(this.masterGain);
+    osc.start(now);
+    osc.stop(now + 0.09);
+
+    const osc2 = this.ctx.createOscillator();
+    const g2 = this.ctx.createGain();
+    osc2.type = 'triangle';
+    osc2.frequency.setValueAtTime(deployed ? 980 : 640, now + 0.055);
+    osc2.frequency.exponentialRampToValueAtTime(deployed ? 440 : 280, now + 0.12);
+    g2.gain.setValueAtTime(0.11, now + 0.055);
+    g2.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
+    osc2.connect(g2);
+    g2.connect(this.masterGain);
+    osc2.start(now + 0.055);
+    osc2.stop(now + 0.15);
+  }
+
+  public playSlip(): void {
+    if (!this.ctx || !this.masterGain || !this.noiseBuffer || !this.enabled) return;
+    const now = this.ctx.currentTime;
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    const bp = this.ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(1350, now);
+    bp.frequency.exponentialRampToValueAtTime(420, now + 0.18);
+    bp.Q.value = 1.6;
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.26, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
+    src.connect(bp);
+    bp.connect(g);
+    g.connect(this.masterGain);
+    src.start(now, Math.random() * 0.5, 0.24);
+  }
+
+  public playBodyFall(intensity = 1.0): void {
+    if (!this.ctx || !this.masterGain || !this.noiseBuffer || !this.enabled) return;
+    const now = this.ctx.currentTime;
+    const amp = Math.min(0.65, 0.25 + intensity * 0.35);
+
+    const osc = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(98, now);
+    osc.frequency.exponentialRampToValueAtTime(28, now + 0.24);
+    g.gain.setValueAtTime(amp, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.28);
+    osc.connect(g);
+    g.connect(this.masterGain);
+    osc.start(now);
+    osc.stop(now + 0.3);
+
+    // Gear/canvas slap against concrete
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    const lp = this.ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.value = 380;
+    const ng = this.ctx.createGain();
+    ng.gain.setValueAtTime(amp * 0.72, now);
+    ng.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
+    src.connect(lp);
+    lp.connect(ng);
+    ng.connect(this.masterGain);
+    src.start(now, Math.random() * 0.5, 0.24);
+  }
+
+  public playGetUp(): void {
+    if (!this.ctx || !this.masterGain || !this.noiseBuffer || !this.enabled) return;
+    const now = this.ctx.currentTime;
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    const bp = this.ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(420, now);
+    bp.frequency.linearRampToValueAtTime(720, now + 0.28);
+    bp.Q.value = 0.9;
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(0.14, now + 0.08);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.36);
+    src.connect(bp);
+    bp.connect(g);
+    g.connect(this.masterGain);
+    src.start(now, Math.random() * 0.4, 0.38);
+  }
+
+  public playVault(): void {
+    if (!this.ctx || !this.masterGain || !this.noiseBuffer || !this.enabled) return;
+    const now = this.ctx.currentTime;
+    // Crisp palm slap on steel/timber + cloth whoosh
+    const osc = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(165, now);
+    osc.frequency.exponentialRampToValueAtTime(68, now + 0.08);
+    g.gain.setValueAtTime(0.22, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
+    osc.connect(g);
+    g.connect(this.masterGain);
+    osc.start(now);
+    osc.stop(now + 0.11);
+
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    const bp = this.ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(680, now + 0.03);
+    bp.frequency.exponentialRampToValueAtTime(1250, now + 0.18);
+    bp.Q.value = 1.2;
+    const ng = this.ctx.createGain();
+    ng.gain.setValueAtTime(0.001, now);
+    ng.gain.linearRampToValueAtTime(0.14, now + 0.06);
+    ng.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
+    src.connect(bp);
+    bp.connect(ng);
+    ng.connect(this.masterGain);
+    src.start(now, Math.random() * 0.4, 0.26);
+  }
+
+  public playMantle(): void {
+    if (!this.ctx || !this.masterGain || !this.noiseBuffer || !this.enabled) return;
+    const now = this.ctx.currentTime;
+    // Double grab thump + gear heave up onto ledge
+    [0, 0.14].forEach((offset, i) => {
+      if (!this.ctx || !this.masterGain) return;
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(i === 0 ? 140 : 112, now + offset);
+      osc.frequency.exponentialRampToValueAtTime(48, now + offset + 0.1);
+      g.gain.setValueAtTime(i === 0 ? 0.18 : 0.24, now + offset);
+      g.gain.exponentialRampToValueAtTime(0.001, now + offset + 0.12);
+      osc.connect(g);
+      g.connect(this.masterGain);
+      osc.start(now + offset);
+      osc.stop(now + offset + 0.13);
+    });
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    const bp = this.ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(480, now);
+    bp.frequency.linearRampToValueAtTime(920, now + 0.3);
+    bp.Q.value = 1.0;
+    const ng = this.ctx.createGain();
+    ng.gain.setValueAtTime(0.001, now);
+    ng.gain.linearRampToValueAtTime(0.15, now + 0.08);
+    ng.gain.exponentialRampToValueAtTime(0.001, now + 0.36);
+    src.connect(bp);
+    bp.connect(ng);
+    ng.connect(this.masterGain);
+    src.start(now, Math.random() * 0.4, 0.38);
+  }
+
+  public playSlideStart(): void {
+    if (!this.ctx || !this.masterGain || !this.noiseBuffer || !this.enabled) return;
+    const now = this.ctx.currentTime;
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    const bp = this.ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(1180, now);
+    bp.frequency.exponentialRampToValueAtTime(340, now + 0.52);
+    bp.Q.value = 0.85;
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(0.28, now + 0.04);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.58);
+    src.connect(bp);
+    bp.connect(g);
+    g.connect(this.masterGain);
+    src.start(now, Math.random() * 0.4, 0.62);
+  }
+
+  public playLandingRoll(): void {
+    if (!this.ctx || !this.masterGain || !this.noiseBuffer || !this.enabled) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(125, now);
+    osc.frequency.exponentialRampToValueAtTime(34, now + 0.22);
+    g.gain.setValueAtTime(0.32, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.25);
+    osc.connect(g);
+    g.connect(this.masterGain);
+    osc.start(now);
+    osc.stop(now + 0.27);
+
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    const lp = this.ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(620, now);
+    lp.frequency.exponentialRampToValueAtTime(240, now + 0.42);
+    const ng = this.ctx.createGain();
+    ng.gain.setValueAtTime(0.24, now);
+    ng.gain.exponentialRampToValueAtTime(0.001, now + 0.45);
+    src.connect(lp);
+    lp.connect(ng);
+    ng.connect(this.masterGain);
+    src.start(now, Math.random() * 0.4, 0.48);
+  }
+
+  public playCheckpoint(): void {
+    if (!this.ctx || !this.masterGain || !this.enabled) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(740, now);
+    osc.frequency.setValueAtTime(980, now + 0.06);
+    g.gain.setValueAtTime(0.11, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.2);
+    osc.connect(g);
+    g.connect(this.masterGain);
+    osc.start(now);
+    osc.stop(now + 0.22);
+  }
+
+  public playCourseFinish(): void {
+    if (!this.ctx || !this.masterGain || !this.enabled) return;
+    const now = this.ctx.currentTime;
+    [523.25, 659.25, 783.99, 1046.5].forEach((freq, i) => {
+      if (!this.ctx || !this.masterGain) return;
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = 'triangle';
+      const t0 = now + i * 0.075;
+      osc.frequency.setValueAtTime(freq, t0);
+      g.gain.setValueAtTime(0.001, t0);
+      g.gain.linearRampToValueAtTime(0.14, t0 + 0.015);
+      g.gain.exponentialRampToValueAtTime(0.001, t0 + 0.34);
+      osc.connect(g);
+      g.connect(this.masterGain);
+      osc.start(t0);
+      osc.stop(t0 + 0.36);
+    });
   }
 
   public playReload(): void {

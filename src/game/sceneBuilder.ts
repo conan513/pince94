@@ -6,6 +6,7 @@ import {
   WindowVolumetricSpec,
 } from './atmosphere';
 import { ITEM_DEFS } from './hideoutData';
+import { buildParkourCourse, ParkourCourseHandle } from './parkourCourse';
 import { BunkerPhysics, ColliderShapeSpec } from './physics';
 import { buildShootingRange, ShootingRangeHandle } from './shootingRange';
 import { TextureLibrary } from './textures';
@@ -26,6 +27,7 @@ export interface BuiltHideout {
   interactables: THREE.Object3D[];
   shootableWalls: THREE.Object3D[];
   shootingRange: ShootingRangeHandle;
+  parkourCourse: ParkourCourseHandle;
   lampLights: {
     light: THREE.PointLight;
     bulbMat: THREE.MeshStandardMaterial;
@@ -39,6 +41,14 @@ export interface BuiltHideout {
   meterNeedle: THREE.Object3D;
   radioLed: THREE.MeshStandardMaterial;
   heaterGlow: THREE.MeshStandardMaterial;
+  windowGlassMat: THREE.MeshStandardMaterial;
+  daylightWindows: {
+    spot: THREE.SpotLight;
+    baseSpotIntensity: number;
+    bounce: THREE.PointLight;
+    baseBounceIntensity: number;
+    target: THREE.Object3D;
+  }[];
   applyStationLevels: (levels: StationLevels, stash: StashItem[]) => void;
   updateStashVisuals: (stash: StashItem[], stashLevel: number) => void;
   dispose: () => void;
@@ -535,10 +545,21 @@ export function buildHideoutScene(tex: TextureLibrary, physics: BunkerPhysics): 
   northWall.receiveShadow = true;
   root.add(northWall);
 
-  const southWall = new THREE.Mesh(new THREE.BoxGeometry(W, H, 0.35), wallMat);
-  southWall.position.set(0, H * 0.5, D * 0.5);
-  southWall.receiveShadow = true;
-  root.add(southWall);
+  // Segmented South wall leaving open doorway at x ∈ [2.5, 5.7], y ∈ [0, 2.9] into the Parkour Training Wing
+  const southWallWest = new THREE.Mesh(new THREE.BoxGeometry(14.5, H, 0.35), wallMat);
+  southWallWest.position.set(-4.75, H * 0.5, D * 0.5);
+  southWallWest.receiveShadow = true;
+  root.add(southWallWest);
+
+  const southWallEast = new THREE.Mesh(new THREE.BoxGeometry(6.3, H, 0.35), wallMat);
+  southWallEast.position.set(8.85, H * 0.5, D * 0.5);
+  southWallEast.receiveShadow = true;
+  root.add(southWallEast);
+
+  const southWallLintel = new THREE.Mesh(new THREE.BoxGeometry(3.2, 0.9, 0.35), wallMat);
+  southWallLintel.position.set(4.1, 3.35, D * 0.5);
+  southWallLintel.receiveShadow = true;
+  root.add(southWallLintel);
 
   const westWall = new THREE.Mesh(new THREE.BoxGeometry(0.35, H, D), wallMat);
   westWall.position.set(-W * 0.5, H * 0.5, 0);
@@ -564,7 +585,9 @@ export function buildHideoutScene(tex: TextureLibrary, physics: BunkerPhysics): 
   const shootableWalls: THREE.Object3D[] = [
     floor,
     northWall,
-    southWall,
+    southWallWest,
+    southWallEast,
+    southWallLintel,
     westWall,
     eastWallSouth,
     eastWallNorth,
@@ -683,6 +706,7 @@ export function buildHideoutScene(tex: TextureLibrary, physics: BunkerPhysics): 
     }),
   );
   const windowVolSpecs: WindowVolumetricSpec[] = [];
+  const daylightWindows: BuiltHideout['daylightWindows'] = [];
   const radiatorMat = trackMat(
     new THREE.MeshStandardMaterial({
       color: 0xc8c0ae,
@@ -772,6 +796,14 @@ export function buildHideoutScene(tex: TextureLibrary, physics: BunkerPhysics): 
     const winBounce = new THREE.PointLight(0xdce8f2, 9.5, 8.5, 2.2);
     winBounce.position.set(0, -0.05, 0.85);
     wg.add(winBounce);
+
+    daylightWindows.push({
+      spot: winSpot,
+      baseSpotIntensity: castShadow ? 128 : 56,
+      bounce: winBounce,
+      baseBounceIntensity: 9.5,
+      target: winTarget,
+    });
 
     wg.position.set(x, y, z);
     wg.rotation.y = rotY;
@@ -1611,6 +1643,24 @@ export function buildHideoutScene(tex: TextureLibrary, physics: BunkerPhysics): 
     focusPoint: shootingRange.focusPoint,
   };
 
+  // --- 4H. DEDICATED PARKOUR TRAINING WING (South Concrete Extension: x = -1.6..10.6, z = 9.0..26.8) ---
+  const parkourCourse = buildParkourCourse(tex, physics, {
+    floorMat,
+    wallMat,
+    ceilMat,
+    rustSteelMat,
+    oliveMat,
+    galvMat,
+    crateMat,
+    benchWoodMat,
+    darkIronMat,
+    hazardMat,
+    rubberDarkMat,
+    redValveMat,
+  });
+  root.add(parkourCourse.root);
+  shootableWalls.push(...parkourCourse.shootables);
+
   // Real volumetric light shafts, god-rays, lamp haze cones, ground fog & GPU-lit dynamic dust
   const atmosphere = buildBunkerAtmosphere(windowVolSpecs, lampVolSpecs);
   root.add(atmosphere.root);
@@ -1798,6 +1848,7 @@ export function buildHideoutScene(tex: TextureLibrary, physics: BunkerPhysics): 
     interactables,
     shootableWalls,
     shootingRange,
+    parkourCourse,
     lampLights,
     tubeFixtures,
     fanBlades,
@@ -1806,9 +1857,12 @@ export function buildHideoutScene(tex: TextureLibrary, physics: BunkerPhysics): 
     meterNeedle,
     radioLed,
     heaterGlow,
+    windowGlassMat,
+    daylightWindows,
     applyStationLevels,
     updateStashVisuals,
     dispose() {
+      parkourCourse.dispose();
       shootingRange.dispose();
       atmosphere.dispose();
       disposables.forEach((d) => d.dispose());

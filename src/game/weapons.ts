@@ -18,12 +18,13 @@ export interface WeaponSpec {
   recoilKickBack: number;
   reloadSec: number;
   impulse: number;
+  requiresBrace?: boolean;
   hipPos: [number, number, number];
   adsPos: [number, number, number];
   shellColor: number;
 }
 
-export const WEAPON_ORDER: WeaponId[] = ['makarov', 'ak74m', 'toz34'];
+export const WEAPON_ORDER: WeaponId[] = ['makarov', 'ak74m', 'toz34', 'ksvk'];
 
 export const WEAPON_SPECS: Record<WeaponId, WeaponSpec> = {
   makarov: {
@@ -89,6 +90,28 @@ export const WEAPON_SPECS: Record<WeaponId, WeaponSpec> = {
     adsPos: [0, -0.106, -0.31],
     shellColor: 0xa12f27,
   },
+  ksvk: {
+    id: 'ksvk',
+    name: 'KSVK-94',
+    shortName: 'KSVK',
+    caliber: '12,7×108 mm',
+    magSize: 5,
+    rpm: 38,
+    defaultFireMode: 'semi',
+    canToggleAuto: false,
+    pellets: 1,
+    spreadHip: 0.036,
+    spreadAds: 0.0005,
+    recoilPitch: 0.24,
+    recoilYaw: 0.045,
+    recoilKickBack: 0.16,
+    reloadSec: 2.55,
+    impulse: 34.0,
+    requiresBrace: true,
+    hipPos: [0.21, -0.23, -0.42],
+    adsPos: [0, -0.162, -0.24],
+    shellColor: 0xc29e4a,
+  },
 };
 
 export interface BuiltWeaponView {
@@ -101,6 +124,8 @@ export interface BuiltWeaponView {
   magRestRot: THREE.Euler;
   barrelHinge: THREE.Group | null;
   breechShells: THREE.Group | null;
+  bipodGroup: THREE.Group | null;
+  bipodLegs: [THREE.Object3D, THREE.Object3D] | null;
   leftHand: THREE.Group;
   leftHandRestPos: THREE.Vector3;
   leftHandRestRot: THREE.Euler;
@@ -221,6 +246,8 @@ export function buildWeaponViewModel(id: WeaponId): BuiltWeaponView {
   const magRestRot = new THREE.Euler();
   let barrelHinge: THREE.Group | null = null;
   let breechShells: THREE.Group | null = null;
+  let bipodGroup: THREE.Group | null = null;
+  let bipodLegs: [THREE.Object3D, THREE.Object3D] | null = null;
 
   const leftHand = new THREE.Group();
   const leftHandRestPos = new THREE.Vector3();
@@ -474,7 +501,7 @@ export function buildWeaponViewModel(id: WeaponId): BuiltWeaponView {
 
     muzzlePoint.position.set(0, 0.05, -0.64);
     ejectPoint.position.set(0.032, 0.072, -0.02);
-  } else {
+  } else if (id === 'toz34') {
     // TOZ-34 over/under double-barrel Soviet shotgun with working break-open hinge!
     const stock = new THREE.Mesh(geo(new THREE.BoxGeometry(0.042, 0.105, 0.34)), darkWood);
     stock.position.set(0, 0.005, 0.22);
@@ -553,6 +580,185 @@ export function buildWeaponViewModel(id: WeaponId): BuiltWeaponView {
 
     muzzlePoint.position.set(0, 0.064, -0.74);
     ejectPoint.position.set(0.032, 0.08, 0.02);
+  } else {
+    // KSVK-94 12.7x108 mm heavy post-Soviet anti-materiel sniper rifle with foldable bipod & optic
+    const matteOlive = mat(
+      new THREE.MeshStandardMaterial({ color: 0x3b4032, roughness: 0.84, metalness: 0.08 }),
+    );
+    const rubberPad = mat(
+      new THREE.MeshStandardMaterial({ color: 0x161717, roughness: 0.94, metalness: 0.02 }),
+    );
+    const scopeGlass = mat(
+      new THREE.MeshPhysicalMaterial({
+        color: 0x3a6e66,
+        roughness: 0.08,
+        metalness: 0.15,
+        clearcoat: 1.0,
+        clearcoatRoughness: 0.05,
+        envMapIntensity: 1.8,
+      }),
+    );
+
+    // Heavy bullpup steel chassis / receiver
+    const receiver = new THREE.Mesh(geo(new THREE.BoxGeometry(0.062, 0.095, 0.56)), parkerSteel);
+    receiver.position.set(0, 0.045, 0.04);
+    group.add(receiver);
+
+    // Protective olive cheek rest & rear buttpad
+    const cheek = new THREE.Mesh(geo(new THREE.BoxGeometry(0.066, 0.044, 0.19)), matteOlive);
+    cheek.position.set(0, 0.098, 0.17);
+    group.add(cheek);
+    const buttpad = new THREE.Mesh(geo(new THREE.BoxGeometry(0.064, 0.125, 0.035)), rubberPad);
+    buttpad.position.set(0, 0.035, 0.33);
+    group.add(buttpad);
+
+    // Thick wood/polymer forend sleeve
+    const handguard = new THREE.Mesh(geo(new THREE.BoxGeometry(0.064, 0.072, 0.28)), matteOlive);
+    handguard.position.set(0, 0.038, -0.26);
+    group.add(handguard);
+
+    // Pistol grip forward of trigger housing (bullpup balance)
+    const grip = new THREE.Mesh(geo(new THREE.BoxGeometry(0.036, 0.12, 0.052)), rubberPad);
+    grip.position.set(0, -0.048, -0.04);
+    grip.rotation.x = 0.22;
+    group.add(grip);
+
+    // Detachable heavy 5-round 12.7x108 steel magazine (rear bullpup position)
+    magazine = new THREE.Group();
+    const magBody = new THREE.Mesh(geo(new THREE.BoxGeometry(0.042, 0.145, 0.145)), bluedSteel);
+    magazine.add(magBody);
+    const magRib = new THREE.Mesh(geo(new THREE.BoxGeometry(0.046, 0.022, 0.15)), parkerSteel);
+    magRib.position.set(0, -0.065, 0);
+    magazine.add(magRib);
+    const bigRound = new THREE.Mesh(geo(new THREE.CylinderGeometry(0.0085, 0.0085, 0.12, 10)), brass);
+    bigRound.rotation.x = Math.PI / 2;
+    bigRound.position.set(0, 0.072, -0.005);
+    magazine.add(bigRound);
+    magRestPos.set(0, -0.062, 0.175);
+    magRestRot.set(-0.08, 0, 0);
+    magazine.position.copy(magRestPos);
+    magazine.rotation.copy(magRestRot);
+    group.add(magazine);
+
+    // Heavy thick 12.7mm fluted barrel extending far forward
+    const barrel = new THREE.Mesh(geo(new THREE.CylinderGeometry(0.018, 0.022, 0.78, 16)), bluedSteel);
+    barrel.rotation.x = Math.PI / 2;
+    barrel.position.set(0, 0.056, -0.58);
+    group.add(barrel);
+
+    // Cooling ribs / barrel shroud collars
+    for (let i = 0; i < 4; i++) {
+      const collar = new THREE.Mesh(geo(new THREE.CylinderGeometry(0.026, 0.026, 0.022, 14)), parkerSteel);
+      collar.rotation.x = Math.PI / 2;
+      collar.position.set(0, 0.056, -0.44 - i * 0.11);
+      group.add(collar);
+    }
+
+    // Massive dual-baffle rectangular anti-materiel muzzle brake
+    const brakeMain = new THREE.Mesh(geo(new THREE.BoxGeometry(0.076, 0.054, 0.14)), parkerSteel);
+    brakeMain.position.set(0, 0.056, -1.01);
+    group.add(brakeMain);
+    for (const bx of [-0.028, 0.028]) {
+      const baffle = new THREE.Mesh(geo(new THREE.BoxGeometry(0.024, 0.044, 0.042)), bluedSteel);
+      baffle.position.set(bx, 0.056, -1.01);
+      group.add(baffle);
+    }
+    const brakeCap = new THREE.Mesh(geo(new THREE.CylinderGeometry(0.017, 0.017, 0.03, 12)), rubberPad);
+    brakeCap.rotation.x = Math.PI / 2;
+    brakeCap.position.set(0, 0.056, -1.072);
+    group.add(brakeCap);
+
+    // Oversized bolt carrier + knurled handle
+    const bolt = new THREE.Group();
+    const boltBody = new THREE.Mesh(geo(new THREE.CylinderGeometry(0.016, 0.016, 0.14, 10)), bluedSteel);
+    boltBody.rotation.x = Math.PI / 2;
+    boltBody.position.set(0.034, 0.068, 0.08);
+    bolt.add(boltBody);
+    const boltKnob = new THREE.Mesh(geo(new THREE.SphereGeometry(0.016, 10, 8)), rubberPad);
+    boltKnob.position.set(0.078, 0.046, 0.11);
+    bolt.add(boltKnob);
+    const boltStem = new THREE.Mesh(geo(new THREE.BoxGeometry(0.046, 0.012, 0.014)), bluedSteel);
+    boltStem.position.set(0.056, 0.056, 0.11);
+    bolt.add(boltStem);
+    group.add(bolt);
+    slideOrBolt = bolt;
+
+    // Top Picatinny / dovetail optic rail
+    const rail = new THREE.Mesh(geo(new THREE.BoxGeometry(0.034, 0.018, 0.34)), bluedSteel);
+    rail.position.set(0, 0.102, -0.02);
+    group.add(rail);
+
+    // High-power Soviet PSO / 1P59 style optical scope
+    const scopeGroup = new THREE.Group();
+    scopeGroup.position.set(0, 0.162, -0.01);
+    for (const rz of [-0.085, 0.055]) {
+      const mount = new THREE.Mesh(geo(new THREE.BoxGeometry(0.038, 0.062, 0.028)), parkerSteel);
+      mount.position.set(0, -0.03, rz);
+      scopeGroup.add(mount);
+    }
+    const tube = new THREE.Mesh(geo(new THREE.CylinderGeometry(0.024, 0.024, 0.28, 16)), bluedSteel);
+    tube.rotation.x = Math.PI / 2;
+    scopeGroup.add(tube);
+    const objBell = new THREE.Mesh(geo(new THREE.CylinderGeometry(0.038, 0.026, 0.095, 16)), parkerSteel);
+    objBell.rotation.x = Math.PI / 2;
+    objBell.position.set(0, 0, -0.17);
+    scopeGroup.add(objBell);
+    const eyeCup = new THREE.Mesh(geo(new THREE.CylinderGeometry(0.032, 0.026, 0.055, 16)), rubberPad);
+    eyeCup.rotation.x = Math.PI / 2;
+    eyeCup.position.set(0, 0, 0.155);
+    scopeGroup.add(eyeCup);
+    const lens = new THREE.Mesh(geo(new THREE.CircleGeometry(0.026, 16)), scopeGlass);
+    lens.position.set(0, 0, 0.175);
+    scopeGroup.add(lens);
+    const turretTop = new THREE.Mesh(geo(new THREE.CylinderGeometry(0.014, 0.014, 0.028, 12)), parkerSteel);
+    turretTop.position.set(0, 0.032, -0.01);
+    scopeGroup.add(turretTop);
+    const turretSide = new THREE.Mesh(geo(new THREE.CylinderGeometry(0.014, 0.014, 0.028, 12)), parkerSteel);
+    turretSide.rotation.z = Math.PI / 2;
+    turretSide.position.set(-0.032, 0, -0.01);
+    scopeGroup.add(turretSide);
+    group.add(scopeGroup);
+
+    // Working articulated steel bipod mounted under forward barrel shroud
+    bipodGroup = new THREE.Group();
+    bipodGroup.position.set(0, 0.018, -0.58);
+    const yoke = new THREE.Mesh(geo(new THREE.BoxGeometry(0.072, 0.032, 0.055)), bluedSteel);
+    bipodGroup.add(yoke);
+
+    const makeBipodLeg = (side: -1 | 1) => {
+      const pivot = new THREE.Group();
+      pivot.position.set(side * 0.032, -0.01, 0);
+      const legTube = new THREE.Mesh(geo(new THREE.CylinderGeometry(0.009, 0.011, 0.31, 10)), parkerSteel);
+      legTube.position.set(0, -0.155, 0);
+      pivot.add(legTube);
+      const footPad = new THREE.Mesh(geo(new THREE.BoxGeometry(0.026, 0.014, 0.042)), rubberPad);
+      footPad.position.set(0, -0.31, 0);
+      pivot.add(footPad);
+      // Starts folded forward tightly under the barrel
+      pivot.rotation.set(-Math.PI * 0.49, 0, side * 0.04);
+      bipodGroup!.add(pivot);
+      return pivot;
+    };
+    const leftLeg = makeBipodLeg(-1);
+    const rightLeg = makeBipodLeg(1);
+    bipodLegs = [leftLeg, rightLeg];
+    group.add(bipodGroup);
+
+    // Connected tactical gloved arms
+    buildArmAssembly(leftHand, true, 0.44);
+    leftHandRestPos.set(-0.024, -0.005, -0.27);
+    leftHandRestRot.set(0.08, -0.16, -0.08);
+    leftHand.position.copy(leftHandRestPos);
+    leftHand.rotation.copy(leftHandRestRot);
+    group.add(leftHand);
+
+    buildArmAssembly(rightHand, false, 0.36);
+    rightHand.position.set(0.012, -0.042, -0.02);
+    rightHand.rotation.set(0.2, 0, 0);
+    group.add(rightHand);
+
+    muzzlePoint.position.set(0, 0.056, -1.09);
+    ejectPoint.position.set(0.042, 0.068, 0.14);
   }
 
   group.add(muzzlePoint, ejectPoint);
@@ -573,6 +779,8 @@ export function buildWeaponViewModel(id: WeaponId): BuiltWeaponView {
     magRestRot,
     barrelHinge,
     breechShells,
+    bipodGroup,
+    bipodLegs,
     leftHand,
     leftHandRestPos,
     leftHandRestRot,

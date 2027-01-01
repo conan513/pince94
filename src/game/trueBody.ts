@@ -1,7 +1,12 @@
 import * as THREE from 'three';
+import { HumanoidRagdoll } from './ragdoll';
+import { ParkourAction, WeaponHand } from './types';
 
 export interface TrueBodyRig {
   root: THREE.Group;
+  applyRecoil: (impulseStrength: number, isShouldered: boolean, hand: WeaponHand) => void;
+  syncFromRagdoll: (ragdoll: HumanoidRagdoll) => void;
+  resetFromRagdoll: () => void;
   update: (
     dt: number,
     playerPos: THREE.Vector3,
@@ -15,6 +20,8 @@ export interface TrueBodyRig {
     stress: number,
     breathPhase: number,
     reloadDip: number,
+    parkourAction?: ParkourAction,
+    parkourPhase?: number,
   ) => void;
   dispose: () => void;
 }
@@ -262,8 +269,105 @@ export function buildTrueBodyRig(): TrueBodyRig {
   let currentHipY = 0.94;
   let currentCrouch = 0;
 
+  // Physical shoulder/torso recoil spring-damper state (shared by player & future NPC rigs)
+  let recoilBack = 0;
+  let recoilBackVel = 0;
+  let recoilTwist = 0;
+  let recoilTwistVel = 0;
+  let recoilShiftZ = 0;
+  let recoilShiftZVel = 0;
+  let recoilShL = 0;
+  let recoilShR = 0;
+
+  const _qTmp = new THREE.Quaternion();
+  const _qPelvis = new THREE.Quaternion();
+  let inRagdoll = false;
+
   return {
     root,
+    syncFromRagdoll(ragdoll: HumanoidRagdoll) {
+      inRagdoll = true;
+      root.position.set(0, 0, 0);
+      root.rotation.set(0, 0, 0);
+
+      const pb = ragdoll.bones.pelvis.body;
+      pelvis.position.set(pb.position.x, pb.position.y, pb.position.z);
+      _qPelvis.set(pb.quaternion.x, pb.quaternion.y, pb.quaternion.z, pb.quaternion.w);
+      pelvis.quaternion.copy(_qPelvis);
+
+      // Torso relative to pelvis
+      torsoPivot.position.set(0, 0.08, 0);
+      torsoPivot.scale.set(1, 1, 1);
+      ragdoll.computeLocalQuat('pelvis', 'torso', _qTmp);
+      torsoPivot.quaternion.copy(_qTmp);
+
+      // Shoulders / upper arms relative to torso
+      upperArmL.position.set(-0.225, 0, -0.02);
+      upperArmR.position.set(0.225, 0, -0.02);
+      ragdoll.computeLocalQuat('torso', 'upperArmL', _qTmp);
+      upperArmL.quaternion.copy(_qTmp);
+      ragdoll.computeLocalQuat('torso', 'upperArmR', _qTmp);
+      upperArmR.quaternion.copy(_qTmp);
+
+      // Legs relative to pelvis -> hip -> knee
+      ragdoll.computeLocalQuat('pelvis', 'thighL', _qTmp);
+      legL.hip.quaternion.copy(_qTmp);
+      ragdoll.computeLocalQuat('thighL', 'shinL', _qTmp);
+      legL.knee.quaternion.copy(_qTmp);
+      legL.ankle.rotation.set(0, 0, 0);
+
+      ragdoll.computeLocalQuat('pelvis', 'thighR', _qTmp);
+      legR.hip.quaternion.copy(_qTmp);
+      ragdoll.computeLocalQuat('thighR', 'shinR', _qTmp);
+      legR.knee.quaternion.copy(_qTmp);
+      legR.ankle.rotation.set(0, 0, 0);
+    },
+    resetFromRagdoll() {
+      if (!inRagdoll) return;
+      inRagdoll = false;
+      pelvis.quaternion.identity();
+      torsoPivot.quaternion.identity();
+      torsoPivot.position.set(0, 0.08, 0);
+      torsoPivot.scale.set(1, 1, 1);
+      upperArmL.quaternion.identity();
+      upperArmR.quaternion.identity();
+      upperArmL.position.set(-0.225, 0, -0.02);
+      upperArmR.position.set(0.225, 0, -0.02);
+      legL.hip.quaternion.identity();
+      legL.knee.quaternion.identity();
+      legR.hip.quaternion.identity();
+      legR.knee.quaternion.identity();
+      recoilBack = 0;
+      recoilBackVel = 0;
+      recoilTwist = 0;
+      recoilTwistVel = 0;
+      recoilShiftZ = 0;
+      recoilShiftZVel = 0;
+      recoilShL = 0;
+      recoilShR = 0;
+      initialized = false;
+    },
+    applyRecoil(impulseStrength: number, isShouldered: boolean, hand: WeaponHand) {
+      const strength = THREE.MathUtils.clamp(impulseStrength, 0, 2.5);
+      const handSign = hand === 'right' ? 1 : -1;
+      const shoulderFactor = isShouldered ? 1.0 : 0.42;
+
+      // Backward chest kick, spine torque (right shoulder twists right / -Y, left twists left / +Y),
+      // and pelvis shove backward along +Z local.
+      recoilBackVel += strength * (isShouldered ? 2.6 : 0.95);
+      recoilTwistVel += -handSign * strength * (isShouldered ? 3.1 : 1.3);
+      recoilShiftZVel += strength * (isShouldered ? 0.56 : 0.16);
+
+      const primaryPunch = strength * (0.42 + 0.45 * shoulderFactor);
+      const supportPunch = strength * 0.18;
+      if (hand === 'right') {
+        recoilShR = Math.min(1, recoilShR + primaryPunch);
+        recoilShL = Math.min(1, recoilShL + supportPunch);
+      } else {
+        recoilShL = Math.min(1, recoilShL + primaryPunch);
+        recoilShR = Math.min(1, recoilShR + supportPunch);
+      }
+    },
     update(
       dt,
       playerPos,
@@ -277,6 +381,8 @@ export function buildTrueBodyRig(): TrueBodyRig {
       stress,
       breathPhase,
       reloadDip,
+      parkourAction = 'none',
+      parkourPhase = 0,
     ) {
       if (!initialized) {
         bodyYaw = yaw;
@@ -320,7 +426,25 @@ export function buildTrueBodyRig(): TrueBodyRig {
       const stride = Math.sin(headBobPhase * 0.5) * (isSprinting ? 0.62 : crouching ? 0.34 : 0.46) * moveFactor;
       const bobDip = Math.abs(Math.cos(headBobPhase * 0.5)) * 0.045 * moveFactor;
 
+      // Integrate body/shoulder recoil spring-damper smoothly back to neutral stance
+      const rDt = Math.min(dt, 0.05);
+      const kBack = 85;
+      const dBack = 12.5;
+      const kTwist = 95;
+      const dTwist = 13.0;
+      const kShift = 105;
+      const dShift = 14.0;
+      recoilBackVel += ((0 - recoilBack) * kBack - recoilBackVel * dBack) * rDt;
+      recoilTwistVel += ((0 - recoilTwist) * kTwist - recoilTwistVel * dTwist) * rDt;
+      recoilShiftZVel += ((0 - recoilShiftZ) * kShift - recoilShiftZVel * dShift) * rDt;
+      recoilBack = THREE.MathUtils.clamp(recoilBack + recoilBackVel * rDt, -0.06, 0.28);
+      recoilTwist = THREE.MathUtils.clamp(recoilTwist + recoilTwistVel * rDt, -0.34, 0.34);
+      recoilShiftZ = THREE.MathUtils.clamp(recoilShiftZ + recoilShiftZVel * rDt, -0.02, 0.11);
+      recoilShL = THREE.MathUtils.damp(recoilShL, 0, 12, dt);
+      recoilShR = THREE.MathUtils.damp(recoilShR, 0, 12, dt);
+
       pelvis.position.y = currentHipY - bobDip;
+      pelvis.position.z = recoilShiftZ;
 
       // Leg stride animation + crouch knee bend
       const crouchHipAngle = currentCrouch * 0.86;
@@ -344,15 +468,70 @@ export function buildTrueBodyRig(): TrueBodyRig {
       const breathWave = Math.sin(breathPhase);
       torsoPivot.scale.set(1 + breathWave * breathAmp, 1 + breathWave * breathAmp * 0.5, 1 + breathWave * breathAmp * 1.4);
 
-      // Torso forward lean when sprinting, crouching, or checking chest rig during reload
+      // Torso forward lean when sprinting, crouching, or checking chest rig during reload + recoil kickback
       const sprintLean = isSprinting && hSpeed > 3.5 ? 0.14 : 0;
       const crouchLean = currentCrouch * 0.22;
-      torsoPivot.rotation.x = -(sprintLean + crouchLean + reloadDip * 0.12) + breathWave * breathAmp * 0.4;
-      torsoPivot.rotation.z = Math.sin(headBobPhase * 0.5) * 0.032 * moveFactor + reloadDip * 0.06;
+      torsoPivot.rotation.x = -(sprintLean + crouchLean + reloadDip * 0.12) + breathWave * breathAmp * 0.4 + recoilBack;
+      torsoPivot.rotation.y = recoilTwist;
+      torsoPivot.rotation.z = Math.sin(headBobPhase * 0.5) * 0.032 * moveFactor + reloadDip * 0.06 - recoilTwist * 0.18;
 
-      // Upper arms dip subtly when reloading or looking down
-      upperArmL.rotation.x = reloadDip * -0.45;
-      upperArmR.rotation.x = reloadDip * -0.15;
+      // Upper arms punch back into the firing shoulder pocket on shots
+      upperArmL.position.z = -0.02 + recoilShL * 0.065;
+      upperArmR.position.z = -0.02 + recoilShR * 0.065;
+      upperArmL.rotation.x = reloadDip * -0.45 + recoilShL * 0.24;
+      upperArmR.rotation.x = reloadDip * -0.15 + recoilShR * 0.24;
+
+      // Apply authentic parkour leg / pelvis / torso choreography on top of base stance
+      if (parkourAction === 'slide') {
+        // Low extended baseball/tactical slide: right leg straight out front so boots are clearly visible!
+        const sEnv = Math.sin(Math.min(1, parkourPhase) * Math.PI * 0.85 + 0.15);
+        pelvis.position.y = THREE.MathUtils.lerp(pelvis.position.y, 0.28, sEnv);
+        pelvis.position.z = 0.08 * sEnv;
+        torsoPivot.rotation.x = THREE.MathUtils.lerp(torsoPivot.rotation.x, 0.62, sEnv);
+        torsoPivot.rotation.z = THREE.MathUtils.lerp(torsoPivot.rotation.z, 0.18, sEnv);
+        legR.hip.rotation.x = 1.38 * sEnv;
+        legR.knee.rotation.x = -0.12 * sEnv;
+        legR.ankle.rotation.x = 0.25 * sEnv;
+        legL.hip.rotation.x = 0.92 * sEnv;
+        legL.knee.rotation.x = -1.78 * sEnv;
+        legL.ankle.rotation.x = 0.42 * sEnv;
+        upperArmL.rotation.x = -0.6 * sEnv;
+      } else if (parkourAction === 'vault') {
+        // Dynamic lateral speed-vault tuck sweeping both knees sharply to the side
+        const vArc = Math.sin(parkourPhase * Math.PI);
+        pelvis.position.y += 0.22 * vArc;
+        torsoPivot.rotation.x = -0.58 * vArc;
+        torsoPivot.rotation.z = 0.48 * vArc;
+        legL.hip.rotation.x = 1.25 * vArc;
+        legL.knee.rotation.x = -1.65 * vArc;
+        legR.hip.rotation.x = 1.05 * vArc;
+        legR.knee.rotation.x = -1.48 * vArc;
+        legL.hip.rotation.z = -0.35 * vArc;
+        legR.hip.rotation.z = -0.35 * vArc;
+        upperArmL.rotation.x = -0.95 * vArc;
+      } else if (parkourAction === 'mantle') {
+        // Heavy ledge heave: torso pitches forward over rim while knees drive up
+        const mArc = Math.sin(parkourPhase * Math.PI);
+        torsoPivot.rotation.x = -0.66 * mArc;
+        legL.hip.rotation.x = 1.32 * mArc;
+        legL.knee.rotation.x = -1.75 * mArc;
+        legR.hip.rotation.x = 0.72 * mArc;
+        legR.knee.rotation.x = -1.2 * mArc;
+        upperArmL.rotation.x = -1.1 * mArc;
+        upperArmR.rotation.x = -0.85 * mArc;
+      } else if (parkourAction === 'roll') {
+        // Tight tucked forward shoulder roll
+        const rollAngle = parkourPhase * Math.PI * 2;
+        pelvis.position.y = 0.42;
+        torsoPivot.rotation.x = -Math.sin(rollAngle) * 0.95 - 0.45;
+        legL.hip.rotation.x = 1.35;
+        legL.knee.rotation.x = -1.85;
+        legR.hip.rotation.x = 1.35;
+        legR.knee.rotation.x = -1.85;
+      } else {
+        legL.hip.rotation.z = 0;
+        legR.hip.rotation.z = 0;
+      }
     },
     dispose() {
       disposables.forEach((d) => d.dispose());

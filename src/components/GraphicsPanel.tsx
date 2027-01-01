@@ -1,4 +1,5 @@
-import { RotateCcw, Sliders, X } from 'lucide-react';
+import { RotateCcw, Sliders, Sun, X } from 'lucide-react';
+import { formatHourClock, TIME_OF_DAY_PRESETS } from '../game/timeOfDay';
 import { EngineTelemetry, GraphicsSettings } from '../game/types';
 
 interface GraphicsPanelProps {
@@ -14,6 +15,19 @@ const UPSCALE_MODES: { id: GraphicsSettings['upscaleMode']; label: string }[] = 
   { id: 'quality', label: 'Minőség (92%)' },
   { id: 'balanced', label: 'Kiegyensúlyozott' },
   { id: 'performance', label: 'Teljesítmény' },
+];
+
+const AA_MODES: { id: NonNullable<GraphicsSettings['antiAliasing']>; label: string }[] = [
+  { id: 'smaa_msaa', label: 'MSAA 4× + SMAA' },
+  { id: 'smaa', label: 'SMAA' },
+  { id: 'fxaa', label: 'FXAA' },
+  { id: 'off', label: 'Ki' },
+];
+
+const TOD_MODES: { id: NonNullable<GraphicsSettings['timeOfDayMode']>; label: string }[] = [
+  { id: 'realtime', label: 'Valós idő' },
+  { id: 'cycle', label: 'Gyors ciklus' },
+  { id: 'manual', label: 'Kézi' },
 ];
 
 export function GraphicsPanel({
@@ -71,6 +85,116 @@ export function GraphicsPanel({
                 </button>
               ))}
             </div>
+          </div>
+
+          {/* Anti-aliasing mode */}
+          <div>
+            <div className="text-xs font-semibold text-[#e6e0d4]">Élsimítás (Anti-Aliasing)</div>
+            <div className="mt-2 grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+              {AA_MODES.map((m) => (
+                <button
+                  key={m.id}
+                  onClick={() => patch('antiAliasing', m.id)}
+                  className={`border px-2.5 py-2 text-xs font-medium transition-colors cursor-pointer ${
+                    (settings.antiAliasing ?? 'smaa_msaa') === m.id
+                      ? 'border-[#c89d54] bg-[#c89d54] text-[#111210]'
+                      : 'border-[#383a36] bg-[#1a1c1d] text-[#c2bdb1] hover:border-[#6e6a60]'
+                  }`}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Time of day & natural sunlight */}
+          <div className="border border-[#38362f] bg-[#101213] p-3.5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Sun className="h-3.5 w-3.5 text-[#e6a84c]" />
+                <span className="text-xs font-semibold text-[#e6e0d4]">
+                  Napszak és természetes fények
+                </span>
+              </div>
+              <span className="font-mono-tabular text-xs text-[#d6b26f]">
+                {telemetry.timeOfDayClock ?? formatHourClock(settings.timeOfDayHour ?? 12.5)} ·{' '}
+                {telemetry.timeOfDayLabel ?? 'Dél'}
+                {typeof telemetry.sunElevationDeg === 'number'
+                  ? ` · Nap: ${telemetry.sunElevationDeg}°`
+                  : ''}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-3 gap-1.5">
+              {TOD_MODES.map((m) => (
+                <button
+                  key={m.id}
+                  onClick={() => patch('timeOfDayMode', m.id)}
+                  className={`border px-2 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                    (settings.timeOfDayMode ?? 'realtime') === m.id
+                      ? 'border-[#c89d54] bg-[#c89d54] text-[#111210]'
+                      : 'border-[#383a36] bg-[#1a1c1d] text-[#c2bdb1] hover:border-[#6e6a60]'
+                  }`}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-3 gap-1.5 sm:grid-cols-6">
+              {TIME_OF_DAY_PRESETS.map((p) => (
+                <button
+                  key={p.id}
+                  onClick={() =>
+                    onChange({
+                      ...settings,
+                      timeOfDayMode: 'manual',
+                      timeOfDayHour: p.hour,
+                    })
+                  }
+                  className={`border px-1.5 py-1.5 text-[11px] font-medium transition-colors cursor-pointer ${
+                    (settings.timeOfDayMode ?? 'realtime') === 'manual' &&
+                    Math.abs((settings.timeOfDayHour ?? 12.5) - p.hour) < 0.35
+                      ? 'border-[#e6a84c] bg-[#2a2315] text-[#f0d08a]'
+                      : 'border-[#343632] bg-[#17191a] text-[#b8b3a6] hover:border-[#6e6a60]'
+                  }`}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+
+            <SliderField
+              label="Óra (gyorsgomb: [ / ])"
+              valueLabel={formatHourClock(
+                (settings.timeOfDayMode ?? 'realtime') === 'manual'
+                  ? (settings.timeOfDayHour ?? 12.5)
+                  : (telemetry.timeOfDayHour ?? settings.timeOfDayHour ?? 12.5),
+              )}
+              min={0}
+              max={23.95}
+              step={0.05}
+              value={
+                (settings.timeOfDayMode ?? 'realtime') === 'manual'
+                  ? (settings.timeOfDayHour ?? 12.5)
+                  : (telemetry.timeOfDayHour ?? settings.timeOfDayHour ?? 12.5)
+              }
+              onChange={(v) =>
+                onChange({ ...settings, timeOfDayMode: 'manual', timeOfDayHour: v })
+              }
+            />
+
+            {(settings.timeOfDayMode ?? 'realtime') === 'cycle' && (
+              <SliderField
+                label="Ciklus sebessége"
+                valueLabel={`${(settings.timeCycleSpeed ?? 0.25).toFixed(2)} óra/mp`}
+                min={0.05}
+                max={2.0}
+                step={0.05}
+                value={settings.timeCycleSpeed ?? 0.25}
+                onChange={(v) => patch('timeCycleSpeed', v)}
+              />
+            )}
           </div>
 
           {/* Sliders */}
@@ -164,6 +288,16 @@ export function GraphicsPanel({
               label="Szem alkalmazk."
               active={settings.eyeAdaptation ?? true}
               onClick={() => patch('eyeAdaptation', !(settings.eyeAdaptation ?? true))}
+            />
+            <ToggleButton
+              label="Mozgási elmos."
+              active={settings.motionBlur ?? true}
+              onClick={() => patch('motionBlur', !(settings.motionBlur ?? true))}
+            />
+            <ToggleButton
+              label="Lencse/ISO/Por"
+              active={settings.lensEffects ?? true}
+              onClick={() => patch('lensEffects', !(settings.lensEffects ?? true))}
             />
             <ToggleButton label="Bloom" active={settings.bloomEnabled} onClick={() => patch('bloomEnabled', !settings.bloomEnabled)} />
             <ToggleButton label="Árnyékok" active={settings.shadowsEnabled} onClick={() => patch('shadowsEnabled', !settings.shadowsEnabled)} />

@@ -1,4 +1,4 @@
-import { Backpack, DoorOpen, X } from 'lucide-react';
+import { Backpack, Compass, DoorOpen, X } from 'lucide-react';
 import { formatRubles, ITEM_DEFS, RAID_ZONES } from '../game/hideoutData';
 import { RaidLootResult } from '../game/types';
 import { ItemIcon } from './ItemIcon';
@@ -7,10 +7,17 @@ interface RaidPanelProps {
   securityLevel: number;
   lastResult: RaidLootResult | null;
   onRunRaid: (zoneIndex: number) => void;
+  onOpenFactory: () => void;
   onClose: () => void;
 }
 
-export function RaidPanel({ securityLevel, lastResult, onRunRaid, onClose }: RaidPanelProps) {
+export function RaidPanel({
+  securityLevel,
+  lastResult,
+  onRunRaid,
+  onOpenFactory,
+  onClose,
+}: RaidPanelProps) {
   return (
     <div className="fixed inset-0 z-30 flex items-center justify-center bg-[#090a0b]/82 p-4">
       <div className="flex max-h-[88vh] w-full max-w-[740px] flex-col border border-[#5a564c]/60 bg-[#141617] shadow-2xl">
@@ -18,7 +25,7 @@ export function RaidPanel({ securityLevel, lastResult, onRunRaid, onClose }: Rai
           <div className="flex items-center gap-2.5">
             <DoorOpen className="h-4 w-4 text-[#c89d54]" />
             <h2 className="font-display text-2xl font-semibold tracking-wide text-[#ece7dc]">
-              Kijárat és gyors portya
+              Kijárat és utazás
             </h2>
           </div>
           <button
@@ -31,9 +38,30 @@ export function RaidPanel({ securityLevel, lastResult, onRunRaid, onClose }: Rai
         </div>
 
         <div className="space-y-4 overflow-y-auto p-6 bunker-scroll">
-          <p className="text-sm text-[#b0aba0]">
-            A külső harci pályák a következő fázisban készülnek el. Addig innen gyors poszt-szovjet
-            zsákmányszerző portyát indíthatsz, hogy feltöltsd a raktárt és tovább fejleszd a pincét.
+          {/* Playable 3D Factory Deployment Hero */}
+          <div className="flex flex-col justify-between gap-3 border border-[#c89d54]/75 bg-[#201c13] p-4 sm:flex-row sm:items-center">
+            <div>
+              <div className="flex items-center gap-2">
+                <Compass className="h-4 w-4 text-[#e6b355]" />
+                <span className="font-display text-lg font-semibold tracking-wide text-[#f5ebd4]">
+                  Factory · 16-os Vegyimű (Játszható 3D pálya)
+                </span>
+              </div>
+              <div className="mt-1 text-xs text-[#c7bfa8]">
+                Bejárható alagutak, Targoncák, Üvegfolyosó, Szivattyúház, Silók, 3 emeletes Iroda, Skybridge és 5 aktív kivonulási kapu.
+              </div>
+            </div>
+            <button
+              onClick={onOpenFactory}
+              className="flex items-center justify-center gap-1.5 bg-[#c89d54] px-4 py-2.5 text-xs font-semibold text-[#111210] hover:bg-[#d8ad62] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Compass className="h-3.5 w-3.5" />
+              Belépés (Térkép)
+            </button>
+          </div>
+
+          <p className="text-xs text-[#9c978d]">
+            Vagy indíts gyors automata portyát zsákmányszerzéshez a búvóhely fejlesztéséhez:
           </p>
 
           <div className="grid grid-cols-1 gap-3">

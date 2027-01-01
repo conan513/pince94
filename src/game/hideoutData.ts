@@ -692,6 +692,7 @@ export const STATIONS: Record<StationId, StationDef> = {
 
 export const DEFAULT_GRAPHICS: GraphicsSettings = {
   upscaleMode: 'quality',
+  antiAliasing: 'smaa_msaa',
   sharpness: 0.72,
   exposure: 1.08,
   bloomEnabled: true,
@@ -703,10 +704,15 @@ export const DEFAULT_GRAPHICS: GraphicsSettings = {
   audioEnabled: true,
   masterVolume: 0.55,
   showColliders: false,
-  bodycamOptics: 0.78,
-  contrast: 1.12,
+  bodycamOptics: 0.85,
+  motionBlur: true,
+  lensEffects: true,
+  contrast: 1.16,
   eyeAdaptation: true,
   ssaoEnabled: true,
+  timeOfDayMode: 'realtime',
+  timeOfDayHour: 12.5,
+  timeCycleSpeed: 0.25,
 };
 
 export const STARTER_STASH: StashItem[] = [
@@ -834,8 +840,14 @@ export function loadSaveState(): HideoutSaveState {
       loadedGraphics.eyeAdaptation = true;
       loadedGraphics.ssaoEnabled = true;
     }
+    if (savedVersion < 6) {
+      loadedGraphics.bodycamOptics = 0.85;
+      loadedGraphics.motionBlur = true;
+      loadedGraphics.lensEffects = true;
+      loadedGraphics.contrast = 1.16;
+    }
     return {
-      version: 5,
+      version: 6,
       rubles: typeof parsed.rubles === 'number' ? parsed.rubles : DEFAULT_SAVE_STATE.rubles,
       stations: { ...DEFAULT_SAVE_STATE.stations, ...(parsed.stations ?? {}) },
       stash: Array.isArray(parsed.stash) ? parsed.stash : STARTER_STASH,

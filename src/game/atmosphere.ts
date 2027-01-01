@@ -29,6 +29,11 @@ export interface BunkerAtmosphereUpdate {
   generatorLevel: number;
   lampIntensities: number[];
   dustEnabled: boolean;
+  daylightShaftColor: THREE.Color;
+  daylightShaftScale: number;
+  daylightDustColor: THREE.Color;
+  sunOffsetX: number;
+  sunReachZ: number;
 }
 
 export interface BunkerAtmosphere {
@@ -185,7 +190,19 @@ export function buildBunkerAtmosphere(
 
   // ================= 1. VOLUMETRIC WINDOW LIGHT SHAFTS & GOD-RAYS =================
   const shaftMats: THREE.ShaderMaterial[] = [];
+  const coreMats: THREE.ShaderMaterial[] = [];
+  const barMats: THREE.ShaderMaterial[] = [];
   const haloMats: THREE.ShaderMaterial[] = [];
+  const beamEntries: {
+    rotY: number;
+    isHero: boolean;
+    beamMesh: THREE.Mesh;
+    coreMesh: THREE.Mesh;
+    sheetA: THREE.Mesh;
+    sheetB: THREE.Mesh;
+    baseWidth: number;
+    baseHeight: number;
+  }[] = [];
 
   const beamGeo = track(new THREE.CylinderGeometry(0.5, 1.48, 1.0, 28, 1, true));
   beamGeo.translate(0, -0.5, 0);
@@ -211,7 +228,7 @@ export function buildBunkerAtmosphere(
         uniforms: {
           uTime: { value: 0 },
           uHaze: { value: 1.0 },
-          uOpacity: { value: win.isHero ? 0.135 : 0.095 },
+          uOpacity: { value: win.isHero ? 0.24 : 0.175 },
           uColor: { value: new THREE.Color(0xdbe5ef) },
           uSeed: { value: i * 4.31 + 1.2 },
           uCameraPos: { value: new THREE.Vector3() },
@@ -263,7 +280,7 @@ export function buildBunkerAtmosphere(
             float alpha = entryFade * distFade * edgeFade * camFade * floorFade * dustMod * barStreak;
             alpha *= uOpacity * uHaze;
 
-            vec3 col = mix(uColor, vec3(0.95, 0.97, 1.0), pow(1.0 - along, 2.4) * 0.42);
+            vec3 col = mix(uColor, uColor * 1.18 + vec3(0.05), pow(1.0 - along, 2.4) * 0.42);
             gl_FragColor = vec4(col * alpha, alpha);
           }
         `,
@@ -286,12 +303,13 @@ export function buildBunkerAtmosphere(
     coreMat.uniforms = {
       uTime: shaftMat.uniforms.uTime,
       uHaze: shaftMat.uniforms.uHaze,
-      uOpacity: { value: win.isHero ? 0.105 : 0.072 },
+      uOpacity: { value: win.isHero ? 0.20 : 0.14 },
       uColor: { value: new THREE.Color(0xeef4fa) },
       uSeed: { value: i * 7.1 + 3.4 },
       uCameraPos: shaftMat.uniforms.uCameraPos,
     };
     const coreMesh = new THREE.Mesh(beamGeo, coreMat);
+    coreMats.push(coreMat);
     coreMesh.position.set(0, 0.02, 0.18);
     coreMesh.quaternion.copy(beamQuat);
     coreMesh.scale.set(win.width * 0.62, beamLen * 0.94, win.height * 0.62);
@@ -303,7 +321,8 @@ export function buildBunkerAtmosphere(
         uniforms: {
           uTime: shaftMat.uniforms.uTime,
           uHaze: shaftMat.uniforms.uHaze,
-          uOpacity: { value: win.isHero ? 0.12 : 0.078 },
+          uOpacity: { value: win.isHero ? 0.20 : 0.13 },
+          uColor: { value: new THREE.Color(0xdde6f0) },
           uSeed: { value: i * 2.9 },
           uCameraPos: shaftMat.uniforms.uCameraPos,
         },
@@ -323,6 +342,7 @@ export function buildBunkerAtmosphere(
           uniform float uTime;
           uniform float uHaze;
           uniform float uOpacity;
+          uniform vec3 uColor;
           uniform float uSeed;
           uniform vec3 uCameraPos;
           varying vec2 vUv;
@@ -348,7 +368,7 @@ export function buildBunkerAtmosphere(
             float alpha = sideMask * entryFade * distFade * floorFade * viewFade * camFade * barMul;
             alpha *= mix(0.55, 1.45, wisp) * uOpacity * uHaze;
 
-            vec3 col = vec3(0.87, 0.91, 0.95);
+            vec3 col = uColor;
             gl_FragColor = vec4(col * alpha, alpha);
           }
         `,
@@ -358,6 +378,7 @@ export function buildBunkerAtmosphere(
         side: THREE.DoubleSide,
       }),
     );
+    barMats.push(barMat);
 
     const sheetA = new THREE.Mesh(barSheetGeo, barMat);
     sheetA.position.set(0, 0.02, 0.17);
@@ -374,12 +395,24 @@ export function buildBunkerAtmosphere(
     sheetB.renderOrder = 4;
     wg.add(sheetB);
 
+    beamEntries.push({
+      rotY: win.rotY,
+      isHero: win.isHero,
+      beamMesh,
+      coreMesh,
+      sheetA,
+      sheetB,
+      baseWidth: win.width,
+      baseHeight: win.height,
+    });
+
     const haloMat = track(
       new THREE.ShaderMaterial({
         uniforms: {
           uTime: { value: 0 },
           uHaze: { value: 1.0 },
           uOpacity: { value: win.isHero ? 0.16 : 0.11 },
+          uColor: { value: new THREE.Color(0xe0eaf5) },
         },
         vertexShader: /* glsl */ `
           varying vec2 vUv;
@@ -392,6 +425,7 @@ export function buildBunkerAtmosphere(
           uniform float uTime;
           uniform float uHaze;
           uniform float uOpacity;
+          uniform vec3 uColor;
           varying vec2 vUv;
           ${SHARED_NOISE_GLSL}
           void main() {
@@ -400,7 +434,7 @@ export function buildBunkerAtmosphere(
             float soft = pow(clamp(1.0 - r, 0.0, 1.0), 2.3);
             float wisp = 0.8 + 0.2 * fbm3(vUv * 3.0 + vec2(uTime * 0.02, -uTime * 0.03));
             float a = soft * wisp * uOpacity * uHaze;
-            gl_FragColor = vec4(vec3(0.88, 0.92, 0.97) * a, a);
+            gl_FragColor = vec4(uColor * a, a);
           }
         `,
         transparent: true,
@@ -557,6 +591,8 @@ export function buildBunkerAtmosphere(
         uMuzzlePower: { value: 0.0 },
         uWinPos: { value: winPosArr },
         uWinDir: { value: winDirArr },
+        uWinColor: { value: new THREE.Color(0xf0f4fa) },
+        uWinPower: { value: 1.0 },
         uLampPos: { value: lampPosArr },
         uLampCol: { value: lampColArr },
         uLampPower: { value: lampPowerArr },
@@ -580,6 +616,8 @@ export function buildBunkerAtmosphere(
         uniform float uMuzzlePower;
         uniform vec3 uWinPos[4];
         uniform vec3 uWinDir[4];
+        uniform vec3 uWinColor;
+        uniform float uWinPower;
         uniform vec3 uLampPos[6];
         uniform vec3 uLampCol[6];
         uniform float uLampPower[6];
@@ -625,7 +663,7 @@ export function buildBunkerAtmosphere(
               float coneR = 0.95 + along * 0.38;
               float inBeam = smoothstep(coneR * 1.32, coneR * 0.24, r);
               float att = exp(-along * 0.27);
-              lit += vec3(1.22, 1.24, 1.28) * inBeam * att * twinkle;
+              lit += uWinColor * uWinPower * inBeam * att * twinkle;
             }
           }
 
@@ -986,21 +1024,61 @@ export function buildBunkerAtmosphere(
   const _tmpTo = new THREE.Vector3();
   const _litTint = new THREE.Color();
 
+  const _dynTarget = new THREE.Vector3();
+  const _dynDir = new THREE.Vector3();
+  const _dynQuat = new THREE.Quaternion();
+  const _negY = new THREE.Vector3(0, -1, 0);
+  const _yAxis = new THREE.Vector3(0, 1, 0);
+  const _sheetTilt = new THREE.Quaternion().setFromAxisAngle(_yAxis, Math.PI * 0.34);
+
   const update = (s: BunkerAtmosphereUpdate) => {
     const hazeFactor = s.ventilationLevel === 1 ? 1.15 : s.ventilationLevel === 2 ? 0.78 : 0.48;
     const ventSpeed = s.ventilationLevel === 1 ? 0.9 : s.ventilationLevel === 2 ? 1.35 : 1.9;
     const genPower = s.generatorLevel === 1 ? 0.65 : s.generatorLevel === 2 ? 1.02 : 1.28;
     const pSpeed = Math.hypot(s.playerVel.x, s.playerVel.z);
+    const dayScale = s.daylightShaftScale;
 
-    for (let i = 0; i < shaftMats.length; i++) {
-      const m = shaftMats[i];
-      m.uniforms.uTime.value = s.time;
-      m.uniforms.uHaze.value = hazeFactor;
-      m.uniforms.uCameraPos.value.copy(s.cameraPos);
+    _dynTarget.set(s.sunOffsetX, -2.75, s.sunReachZ);
+    const dynLen = Math.max(4.4, Math.min(8.2, _dynTarget.length() * 0.9));
+    _dynDir.copy(_dynTarget).normalize();
+    _dynQuat.setFromUnitVectors(_negY, _dynDir);
+
+    for (let i = 0; i < beamEntries.length; i++) {
+      const e = beamEntries[i];
+      const baseBeamOp = e.isHero ? 0.135 : 0.095;
+      const baseCoreOp = e.isHero ? 0.105 : 0.072;
+      const baseBarOp = e.isHero ? 0.12 : 0.078;
+
+      shaftMats[i].uniforms.uTime.value = s.time;
+      shaftMats[i].uniforms.uHaze.value = hazeFactor;
+      shaftMats[i].uniforms.uCameraPos.value.copy(s.cameraPos);
+      shaftMats[i].uniforms.uColor.value.copy(s.daylightShaftColor);
+      shaftMats[i].uniforms.uOpacity.value = baseBeamOp * dayScale;
+
+      coreMats[i].uniforms.uColor.value.copy(s.daylightShaftColor);
+      coreMats[i].uniforms.uOpacity.value = baseCoreOp * dayScale;
+
+      barMats[i].uniforms.uColor.value.copy(s.daylightShaftColor);
+      barMats[i].uniforms.uOpacity.value = baseBarOp * dayScale;
+
+      e.beamMesh.quaternion.copy(_dynQuat);
+      e.beamMesh.scale.set(e.baseWidth * 1.04, dynLen, e.baseHeight * 1.05);
+      e.coreMesh.quaternion.copy(_dynQuat);
+      e.coreMesh.scale.set(e.baseWidth * 0.62, dynLen * 0.94, e.baseHeight * 0.62);
+      e.sheetA.quaternion.copy(_dynQuat);
+      e.sheetA.scale.set(e.baseWidth * 1.18, dynLen * 0.92, 1);
+      e.sheetB.quaternion.copy(_dynQuat).multiply(_sheetTilt);
+      e.sheetB.scale.set(e.baseWidth * 0.96, dynLen * 0.88, 1);
+
+      if (i < winDirArr.length) {
+        winDirArr[i].copy(_dynDir).applyAxisAngle(_yAxis, e.rotY);
+      }
     }
     for (let i = 0; i < haloMats.length; i++) {
       haloMats[i].uniforms.uTime.value = s.time;
       haloMats[i].uniforms.uHaze.value = hazeFactor;
+      haloMats[i].uniforms.uColor.value.copy(s.daylightShaftColor);
+      haloMats[i].uniforms.uOpacity.value = (beamEntries[i]?.isHero ? 0.16 : 0.11) * dayScale;
     }
     for (let i = 0; i < lampConeMats.length; i++) {
       const lm = lampConeMats[i];
@@ -1018,6 +1096,8 @@ export function buildBunkerAtmosphere(
       dustShaderMat.uniforms.uTime.value = s.time;
       dustShaderMat.uniforms.uVentSpeed.value = ventSpeed;
       dustShaderMat.uniforms.uHaze.value = hazeFactor;
+      dustShaderMat.uniforms.uWinColor.value.copy(s.daylightDustColor);
+      dustShaderMat.uniforms.uWinPower.value = THREE.MathUtils.clamp(dayScale * 1.15, 0.08, 1.45);
       dustShaderMat.uniforms.uPlayerPos.value.copy(s.playerPos);
       dustShaderMat.uniforms.uPlayerSpeed.value = pSpeed;
       dustShaderMat.uniforms.uFlashPos.value.copy(s.flashPos);
@@ -1093,10 +1173,10 @@ export function buildBunkerAtmosphere(
       p.mat.rotation += p.rotSpeed * s.dt;
 
       // Subtle dynamic lighting tint so smoke crossing sunbeams or flashlight brightens organically
-      let boost = 0.42;
+      let boost = 0.36;
       for (let w = 0; w < winPosArr.length; w++) {
         const d = p.sprite.position.distanceTo(winPosArr[w]);
-        if (d < 7.5) boost += Math.exp(-d * 0.28) * 0.72;
+        if (d < 7.5) boost += Math.exp(-d * 0.28) * 0.72 * dayScale;
       }
       if (s.flashOn) {
         _tmpTo.subVectors(p.sprite.position, s.flashPos);

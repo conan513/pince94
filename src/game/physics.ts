@@ -56,13 +56,22 @@ export interface PhysicsRoomBounds {
   ceilingY: number;
 }
 
+export interface VaultMantleCandidate {
+  kind: 'vault' | 'mantle';
+  targetTopY: number;
+  landingPos: THREE.Vector3;
+  midPos: THREE.Vector3;
+  obstacleRec: StaticBodyRecord;
+}
+
 const FIXED_DT = 1 / 60;
 const MAX_SUBSTEPS = 4;
 
 // Collision filter groups so a grabbed prop never fights the player's own capsule
-const GROUP_DEFAULT = 1;
-const GROUP_PLAYER = 2;
-const GROUP_HELD = 4;
+export const GROUP_DEFAULT = 1;
+export const GROUP_PLAYER = 2;
+export const GROUP_HELD = 4;
+export const GROUP_RAGDOLL = 8;
 
 const _tmpVec = new THREE.Vector3();
 const _tmpQuat = new THREE.Quaternion();
@@ -109,13 +118,8 @@ function buildDebugObjectForShape(spec: ColliderShapeSpec, color: number): THREE
 }
 
 export class BunkerPhysics {
-  public readonly bounds: PhysicsRoomBounds = {
-    minX: -11.82,
-    maxX: 11.82,
-    minZ: -8.82,
-    maxZ: 8.82,
-    ceilingY: 3.78,
-  };
+  public readonly mode: 'hideout' | 'factory';
+  public readonly bounds: PhysicsRoomBounds;
 
   public readonly world: CANNON.World;
   public readonly props: DynamicProp[] = [];
@@ -123,24 +127,43 @@ export class BunkerPhysics {
   public readonly debugGroup = new THREE.Group();
   public onImpact?: (sound: PropMaterialSound, speed: number, pos?: { x: number; y: number; z: number }) => void;
 
-  private readonly materials: Record<'concrete' | PropMaterialSound, CANNON.Material>;
+  private readonly materials: Record<'concrete' | 'ragdoll' | PropMaterialSound, CANNON.Material>;
   private readonly playerBody: CANNON.Body;
+  private playerActive = true;
   private accumulator = 0;
   private debugVisible = false;
 
-  constructor() {
+  constructor(mode: 'hideout' | 'factory' = 'hideout') {
+    this.mode = mode;
+    this.bounds =
+      mode === 'factory'
+        ? {
+            minX: -41.8,
+            maxX: 41.8,
+            minZ: -33.8,
+            maxZ: 33.8,
+            ceilingY: 17.0,
+          }
+        : {
+            minX: -11.82,
+            maxX: 11.82,
+            minZ: -8.82,
+            maxZ: 8.82,
+            ceilingY: 3.78,
+          };
     this.world = new CANNON.World({
       gravity: new CANNON.Vec3(0, -9.82, 0),
     });
     this.world.broadphase = new CANNON.SAPBroadphase(this.world);
     this.world.allowSleep = true;
-    (this.world.solver as CANNON.GSSolver).iterations = 12;
+    (this.world.solver as CANNON.GSSolver).iterations = 24;
     (this.world.solver as CANNON.GSSolver).tolerance = 0.001;
 
     this.debugGroup.visible = false;
 
     this.materials = {
       concrete: new CANNON.Material('concrete'),
+      ragdoll: new CANNON.Material('ragdoll'),
       wood: new CANNON.Material('wood'),
       metal: new CANNON.Material('metal'),
       glass: new CANNON.Material('glass'),
@@ -181,13 +204,38 @@ export class BunkerPhysics {
     addPair('rubber', 'metal', 0.82, 0.38);
     addPair('rubber', 'wood', 0.84, 0.36);
 
+    // High-grip fabric/gear/boot friction for skeletal ragdolls so fallen bodies stop decisively on concrete
+    const addRagdollPair = (
+      other: keyof typeof this.materials,
+      friction: number,
+      restitution: number,
+    ) => {
+      this.world.addContactMaterial(
+        new CANNON.ContactMaterial(this.materials.ragdoll, this.materials[other], {
+          friction,
+          restitution,
+          contactEquationStiffness: 1e7,
+          contactEquationRelaxation: 3,
+          frictionEquationStiffness: 1e7,
+          frictionEquationRelaxation: 3,
+        }),
+      );
+    };
+    addRagdollPair('concrete', 1.45, 0.02);
+    addRagdollPair('wood', 1.25, 0.02);
+    addRagdollPair('metal', 1.05, 0.04);
+    addRagdollPair('rubber', 1.55, 0.04);
+    addRagdollPair('plastic', 1.15, 0.03);
+    addRagdollPair('glass', 0.85, 0.05);
+    addRagdollPair('ragdoll', 1.2, 0.02);
+
     // Build exact bunker room shell planes (floor, ceiling, 4 walls)
     const addPlane = (pos: [number, number, number], euler: [number, number, number]) => {
       const b = new CANNON.Body({
         mass: 0,
         material: this.materials.concrete,
         collisionFilterGroup: GROUP_DEFAULT,
-        collisionFilterMask: GROUP_DEFAULT | GROUP_HELD,
+        collisionFilterMask: GROUP_DEFAULT | GROUP_HELD | GROUP_RAGDOLL,
       });
       b.addShape(new CANNON.Plane());
       b.position.set(pos[0], pos[1], pos[2]);
@@ -196,14 +244,25 @@ export class BunkerPhysics {
     };
 
     addPlane([0, 0, 0], [-Math.PI / 2, 0, 0]);
-    addPlane([0, this.bounds.ceilingY, 0], [Math.PI / 2, 0, 0]);
-    addPlane([0, 0, this.bounds.minZ], [0, 0, 0]);
-    addPlane([0, 0, this.bounds.maxZ], [0, Math.PI, 0]);
-    addPlane([this.bounds.minX, 0, 0], [0, Math.PI / 2, 0]);
-    // East wall is segmented with static boxes to leave the shooting range doorway open (z ∈ [-7.4, -3.8], y ∈ [0, 2.8])
-    this.addStaticBox('wall_east_south', 12.0, 2.6, 0.36, 12.8, 3.8, 1.9);
-    this.addStaticBox('wall_east_north', 12.0, -8.2, 0.36, 1.6, 3.8, 1.9);
-    this.addStaticBox('wall_east_lintel', 12.0, -5.6, 0.36, 3.6, 1.0, 3.3);
+    if (this.mode === 'factory') {
+      // Factory outer containment shell (North, South, West, East) around Underground + Main Hall
+      addPlane([0, 0, this.bounds.minZ], [0, 0, 0]);
+      addPlane([0, 0, this.bounds.maxZ], [0, Math.PI, 0]);
+      addPlane([this.bounds.minX, 0, 0], [0, Math.PI / 2, 0]);
+      addPlane([this.bounds.maxX, 0, 0], [0, -Math.PI / 2, 0]);
+    } else {
+      // Main bunker ceiling is enforced by ceilingClearanceAt() so the taller South parkour wing (4.55m) stays open
+      addPlane([0, 0, this.bounds.minZ], [0, 0, 0]);
+      // South wall is segmented with static boxes to leave the Parkour wing doorway open (x ∈ [2.5, 5.7], y ∈ [0, 2.9])
+      this.addStaticBox('wall_south_west', -4.75, 9.0, 14.5, 0.36, 3.8, 1.9);
+      this.addStaticBox('wall_south_east', 8.85, 9.0, 6.3, 0.36, 3.8, 1.9);
+      this.addStaticBox('wall_south_lintel', 4.1, 9.0, 3.2, 0.36, 0.9, 3.35);
+      addPlane([this.bounds.minX, 0, 0], [0, Math.PI / 2, 0]);
+      // East wall is segmented with static boxes to leave the shooting range doorway open (z ∈ [-7.4, -3.8], y ∈ [0, 2.8])
+      this.addStaticBox('wall_east_south', 12.0, 2.6, 0.36, 12.8, 3.8, 1.9);
+      this.addStaticBox('wall_east_north', 12.0, -8.2, 0.36, 1.6, 3.8, 1.9);
+      this.addStaticBox('wall_east_lintel', 12.0, -5.6, 0.36, 3.6, 1.0, 3.3);
+    }
 
     // Kinematic player capsule driven by real player velocity so walking pushes/tips props!
     this.playerBody = new CANNON.Body({
@@ -216,6 +275,87 @@ export class BunkerPhysics {
     });
     this.playerBody.addShape(new CANNON.Cylinder(0.38, 0.38, 1.65, 12));
     this.world.addBody(this.playerBody);
+  }
+
+  public getConcreteMaterial(): CANNON.Material {
+    return this.materials.concrete;
+  }
+
+  public getRagdollMaterial(): CANNON.Material {
+    return this.materials.ragdoll;
+  }
+
+  public setPlayerActive(active: boolean): void {
+    if (this.playerActive === active) return;
+    this.playerActive = active;
+    if (active) {
+      this.world.addBody(this.playerBody);
+    } else {
+      this.world.removeBody(this.playerBody);
+    }
+  }
+
+  public checkFootSlip(
+    playerPos: THREE.Vector3,
+    playerVel: THREE.Vector3,
+    playerHeight: number,
+    isSprinting: boolean,
+    heldPropId: string | null,
+  ): { prop: DynamicProp; side: 'left' | 'right'; slipDir: THREE.Vector3 } | null {
+    if (!isSprinting) return null;
+    const hSpeed = Math.hypot(playerVel.x, playerVel.z);
+    if (hSpeed < 4.15) return null;
+
+    const feetY = playerPos.y - playerHeight;
+    for (let i = 0; i < this.props.length; i++) {
+      const p = this.props[i];
+      if (p.id === heldPropId) continue;
+      // Low/rollable/steppable physics objects sitting on or near the floor
+      const propY = p.body.position.y;
+      if (propY < feetY - 0.1 || propY > feetY + 0.52) continue;
+      // Very heavy immovable-feeling crates (>26kg) bump instead of shooting out underfoot
+      if (p.mass > 26) continue;
+
+      const dx = p.body.position.x - playerPos.x;
+      const dz = p.body.position.z - playerPos.z;
+      const dist = Math.hypot(dx, dz);
+      const triggerR = Math.min(0.62, p.approxRadius + 0.28);
+      if (dist > triggerR) continue;
+
+      // Require stepping broadly INTO the object (not just brushing behind)
+      const fwdX = playerVel.x / hSpeed;
+      const fwdZ = playerVel.z / hSpeed;
+      const ahead = dx * fwdX + dz * fwdZ;
+      if (ahead < -0.16) continue;
+
+      // Determine which foot hit it based on player's lateral right vector (-fwdZ, fwdX)
+      const lat = dx * -fwdZ + dz * fwdX;
+      const side: 'left' | 'right' = lat < 0 ? 'left' : 'right';
+
+      // Kick the slipped-on prop realistically out backward/sideways beneath the boot!
+      p.body.wakeUp();
+      const kickMag = Math.max(2.6, Math.min(8.5, hSpeed * p.mass * 0.42));
+      p.body.applyImpulse(
+        new CANNON.Vec3(
+          -fwdX * kickMag + (side === 'left' ? -fwdZ : fwdZ) * kickMag * 0.35,
+          Math.min(2.2, kickMag * 0.28),
+          -fwdZ * kickMag + (side === 'left' ? fwdX : -fwdX) * kickMag * 0.35,
+        ),
+        new CANNON.Vec3(0, 0.04, 0),
+      );
+      p.body.angularVelocity.set(
+        (Math.random() - 0.5) * 8,
+        (Math.random() - 0.5) * 6,
+        (Math.random() - 0.5) * 8,
+      );
+
+      return {
+        prop: p,
+        side,
+        slipDir: new THREE.Vector3(fwdX, 0, fwdZ),
+      };
+    }
+    return null;
   }
 
   public setDebugVisible(visible: boolean): void {
@@ -247,7 +387,7 @@ export class BunkerPhysics {
       material: this.materials.concrete,
       position: new CANNON.Vec3(cx, cy, cz),
       collisionFilterGroup: GROUP_DEFAULT,
-      collisionFilterMask: GROUP_DEFAULT | GROUP_HELD,
+      collisionFilterMask: GROUP_DEFAULT | GROUP_HELD | GROUP_RAGDOLL,
     });
     body.quaternion.setFromAxisAngle(new CANNON.Vec3(0, 1, 0), rotationY);
     const spec: ColliderShapeSpec = { kind: 'box', width, height, depth };
@@ -259,13 +399,18 @@ export class BunkerPhysics {
     debugMesh.rotation.y = rotationY;
     this.debugGroup.add(debugMesh);
 
+    const cos = Math.abs(Math.cos(rotationY));
+    const sin = Math.abs(Math.sin(rotationY));
+    const halfW = (width * cos + depth * sin) * 0.5;
+    const halfD = (width * sin + depth * cos) * 0.5;
+
     const rec: StaticBodyRecord = {
       id,
       body,
-      minX: cx - width * 0.5,
-      maxX: cx + width * 0.5,
-      minZ: cz - depth * 0.5,
-      maxZ: cz + depth * 0.5,
+      minX: cx - halfW,
+      maxX: cx + halfW,
+      minZ: cz - halfD,
+      maxZ: cz + halfD,
       minY: cy - height * 0.5,
       maxY: cy + height * 0.5,
       active: true,
@@ -288,7 +433,7 @@ export class BunkerPhysics {
       material: this.materials.metal,
       position: new CANNON.Vec3(cx, cy, cz),
       collisionFilterGroup: GROUP_DEFAULT,
-      collisionFilterMask: GROUP_DEFAULT | GROUP_HELD,
+      collisionFilterMask: GROUP_DEFAULT | GROUP_HELD | GROUP_RAGDOLL,
     });
     const spec: ColliderShapeSpec = {
       kind: 'cylinder',
@@ -373,7 +518,7 @@ export class BunkerPhysics {
       sleepSpeedLimit: 0.14,
       sleepTimeLimit: 0.65,
       collisionFilterGroup: GROUP_DEFAULT,
-      collisionFilterMask: GROUP_DEFAULT | GROUP_PLAYER | GROUP_HELD,
+      collisionFilterMask: GROUP_DEFAULT | GROUP_PLAYER | GROUP_HELD | GROUP_RAGDOLL,
     });
 
     if (params.euler) {
@@ -436,7 +581,7 @@ export class BunkerPhysics {
       prop.body.wakeUp();
     } else {
       prop.body.collisionFilterGroup = GROUP_DEFAULT;
-      prop.body.collisionFilterMask = GROUP_DEFAULT | GROUP_PLAYER | GROUP_HELD;
+      prop.body.collisionFilterMask = GROUP_DEFAULT | GROUP_PLAYER | GROUP_HELD | GROUP_RAGDOLL;
       prop.body.wakeUp();
     }
   }
@@ -461,22 +606,14 @@ export class BunkerPhysics {
     playerHeight: number,
     playerVel: THREE.Vector3,
   ): void {
-    if (pos.x < this.bounds.minX + radius) {
-      pos.x = this.bounds.minX + radius;
-      playerVel.x = Math.max(0, playerVel.x);
-    }
-    const inDoorwayOrRange = pos.z >= -7.35 && pos.z <= -3.85;
-    if (pos.x > 11.45 && pos.x < 12.4 && !inDoorwayOrRange) {
-      if (pos.x < 12.0) {
+    if (this.mode === 'factory') {
+      if (pos.x < this.bounds.minX + radius) {
+        pos.x = this.bounds.minX + radius;
+        playerVel.x = Math.max(0, playerVel.x);
+      } else if (pos.x > this.bounds.maxX - radius) {
         pos.x = this.bounds.maxX - radius;
         playerVel.x = Math.min(0, playerVel.x);
       }
-    }
-    if (pos.x > 30.2 - radius) {
-      pos.x = 30.2 - radius;
-      playerVel.x = Math.min(0, playerVel.x);
-    }
-    if (pos.x <= 12.05) {
       if (pos.z < this.bounds.minZ + radius) {
         pos.z = this.bounds.minZ + radius;
         playerVel.z = Math.max(0, playerVel.z);
@@ -485,20 +622,71 @@ export class BunkerPhysics {
         playerVel.z = Math.min(0, playerVel.z);
       }
     } else {
-      if (pos.z < -8.62 + radius) {
-        pos.z = -8.62 + radius;
-        playerVel.z = Math.max(0, playerVel.z);
-      } else if (pos.z > -3.08 - radius) {
-        pos.z = -3.08 - radius;
-        playerVel.z = Math.min(0, playerVel.z);
+      if (pos.x < this.bounds.minX + radius) {
+        pos.x = this.bounds.minX + radius;
+        playerVel.x = Math.max(0, playerVel.x);
+      }
+      const inRangeDoor = pos.z >= -7.35 && pos.z <= -3.85;
+      if (pos.z <= 9.05 && pos.x > 11.45 && pos.x < 12.4 && !inRangeDoor) {
+        if (pos.x < 12.0) {
+          pos.x = this.bounds.maxX - radius;
+          playerVel.x = Math.min(0, playerVel.x);
+        }
+      }
+      if (pos.x > 30.2 - radius) {
+        pos.x = 30.2 - radius;
+        playerVel.x = Math.min(0, playerVel.x);
+      }
+
+      const inParkourDoor = pos.x >= 2.55 && pos.x <= 5.65;
+      if (pos.z > 8.45 && pos.z < 9.4 && !inParkourDoor) {
+        if (pos.z < 9.0) {
+          pos.z = this.bounds.maxZ - radius;
+          playerVel.z = Math.min(0, playerVel.z);
+        } else {
+          pos.z = 9.18 + radius;
+          playerVel.z = Math.max(0, playerVel.z);
+        }
+      }
+
+      if (pos.z > 9.05) {
+        // Dedicated South Parkour Wing bounds: x ∈ [-1.6, 10.6], z ∈ [9.0, 26.8]
+        if (pos.x < -1.6 + radius) {
+          pos.x = -1.6 + radius;
+          playerVel.x = Math.max(0, playerVel.x);
+        } else if (pos.x > 10.6 - radius) {
+          pos.x = 10.6 - radius;
+          playerVel.x = Math.min(0, playerVel.x);
+        }
+        if (pos.z > 26.8 - radius) {
+          pos.z = 26.8 - radius;
+          playerVel.z = Math.min(0, playerVel.z);
+        }
+      } else if (pos.x <= 12.05) {
+        if (pos.z < this.bounds.minZ + radius) {
+          pos.z = this.bounds.minZ + radius;
+          playerVel.z = Math.max(0, playerVel.z);
+        } else if (pos.z > this.bounds.maxZ - radius && !inParkourDoor) {
+          pos.z = this.bounds.maxZ - radius;
+          playerVel.z = Math.min(0, playerVel.z);
+        }
+      } else {
+        if (pos.z < -8.62 + radius) {
+          pos.z = -8.62 + radius;
+          playerVel.z = Math.max(0, playerVel.z);
+        } else if (pos.z > -3.08 - radius) {
+          pos.z = -3.08 - radius;
+          playerVel.z = Math.min(0, playerVel.z);
+        }
       }
     }
 
     const playerFeetY = pos.y - playerHeight;
+    const stepClear = this.mode === 'factory' ? 0.34 : 0.1;
     for (let i = 0; i < this.staticRecords.length; i++) {
       const c = this.staticRecords[i];
       if (!c.active) continue;
-      if (playerFeetY >= c.maxY - 0.1 || pos.y <= c.minY + 0.05) continue;
+      if (playerFeetY >= c.maxY - stepClear || pos.y <= c.minY + 0.05) continue;
 
       const closestX = Math.max(c.minX, Math.min(pos.x, c.maxX));
       const closestZ = Math.max(c.minZ, Math.min(pos.z, c.maxZ));
@@ -533,6 +721,153 @@ export class BunkerPhysics {
     }
   }
 
+  /**
+   * Returns highest solid horizontal top surface directly beneath the player's footprint
+   * that is reachable by standing / stepping up (default 0.42m).
+   */
+  public getSupportHeight(
+    x: number,
+    z: number,
+    feetY: number,
+    radius: number,
+    stepUp = 0.42,
+  ): number {
+    let supportY = 0;
+    const footR = radius * 0.78;
+    for (let i = 0; i < this.staticRecords.length; i++) {
+      const c = this.staticRecords[i];
+      if (!c.active) continue;
+      if (c.maxY <= supportY || c.maxY > feetY + stepUp) continue;
+      if (c.maxY > this.bounds.ceilingY - 0.15) continue;
+      if (
+        x + footR >= c.minX &&
+        x - footR <= c.maxX &&
+        z + footR >= c.minZ &&
+        z - footR <= c.maxZ
+      ) {
+        supportY = c.maxY;
+      }
+    }
+    return supportY;
+  }
+
+  /**
+   * Returns lowest overhead solid obstacle bottom directly above the player's waist/chest
+   * (used to stop standing up inside low slide-under ducts).
+   */
+  public ceilingClearanceAt(x: number, z: number, feetY: number, radius: number): number {
+    let minCeil = this.mode === 'factory' ? this.bounds.ceilingY : z > 9.05 ? 5.02 : this.bounds.ceilingY;
+    const headR = radius * 0.72;
+    for (let i = 0; i < this.staticRecords.length; i++) {
+      const c = this.staticRecords[i];
+      if (!c.active) continue;
+      if (c.minY < feetY + 0.52 || c.minY >= minCeil) continue;
+      if (
+        x + headR >= c.minX &&
+        x - headR <= c.maxX &&
+        z + headR >= c.minZ &&
+        z - headR <= c.maxZ
+      ) {
+        minCeil = c.minY;
+      }
+    }
+    return minCeil;
+  }
+
+  /**
+   * Probes directly ahead for a vaultable barrier or mantleable elevated ledge.
+   */
+  public detectVaultOrMantle(
+    pos: THREE.Vector3,
+    eyeH: number,
+    forward: THREE.Vector3,
+    radius = 0.38,
+  ): VaultMantleCandidate | null {
+    const feetY = pos.y - eyeH;
+    const fwdX = forward.x;
+    const fwdZ = forward.z;
+    const fLen = Math.hypot(fwdX, fwdZ);
+    if (fLen < 0.01) return null;
+    const nx = fwdX / fLen;
+    const nz = fwdZ / fLen;
+
+    const probeDistances = [0.62, 0.96, 1.24];
+    let best: VaultMantleCandidate | null = null;
+    let bestScore = Infinity;
+
+    for (let i = 0; i < this.staticRecords.length; i++) {
+      const c = this.staticRecords[i];
+      if (!c.active) continue;
+      const relTop = c.maxY - feetY;
+      // Ignore floors/low steps and full walls touching ceiling
+      if (relTop < 0.48 || relTop > 2.08) continue;
+      if (c.maxY > this.bounds.ceilingY - 0.9) continue;
+
+      let hitDist = -1;
+      for (const d of probeDistances) {
+        const px = pos.x + nx * d;
+        const pz = pos.z + nz * d;
+        if (px >= c.minX - 0.14 && px <= c.maxX + 0.14 && pz >= c.minZ - 0.14 && pz <= c.maxZ + 0.14) {
+          hitDist = d;
+          break;
+        }
+      }
+      if (hitDist < 0) continue;
+
+      // Measure horizontal thickness of obstacle along player's forward axis
+      const thickness = Math.abs(nx) > Math.abs(nz) ? c.maxX - c.minX : c.maxZ - c.minZ;
+      const isLowHurdle = relTop >= 0.48 && relTop <= 1.18 && thickness <= 0.85;
+
+      // Verify headroom above target top
+      const ceilAbove = this.ceilingClearanceAt(
+        pos.x + nx * (hitDist + 0.25),
+        pos.z + nz * (hitDist + 0.25),
+        c.maxY,
+        radius,
+      );
+      if (ceilAbove - c.maxY < 1.15) continue;
+
+      if (isLowHurdle) {
+        // Compute landing spot cleanly on far side of barrier
+        const farDist = hitDist + thickness + 0.58;
+        const lx = pos.x + nx * farDist;
+        const lz = pos.z + nz * farDist;
+        const landSupportY = this.getSupportHeight(lx, lz, c.maxY + 0.1, radius, 0.25);
+        const mx = pos.x + nx * (hitDist + thickness * 0.18);
+        const mz = pos.z + nz * (hitDist + thickness * 0.18);
+        const score = hitDist;
+        if (score < bestScore) {
+          bestScore = score;
+          best = {
+            kind: 'vault',
+            targetTopY: c.maxY,
+            midPos: new THREE.Vector3(mx, c.maxY + 0.18, mz),
+            landingPos: new THREE.Vector3(lx, landSupportY, lz),
+            obstacleRec: c,
+          };
+        }
+      } else if (relTop >= 0.56 && relTop <= 2.08) {
+        // Mantle onto top edge of elevated platform / crate
+        const lx = Math.max(c.minX + 0.34, Math.min(c.maxX - 0.34, pos.x + nx * (hitDist + 0.44)));
+        const lz = Math.max(c.minZ + 0.34, Math.min(c.maxZ - 0.34, pos.z + nz * (hitDist + 0.44)));
+        const mx = Math.max(c.minX - 0.08, Math.min(c.maxX + 0.08, pos.x + nx * 0.36));
+        const mz = Math.max(c.minZ - 0.08, Math.min(c.maxZ + 0.08, pos.z + nz * 0.36));
+        const score = hitDist + 0.15;
+        if (score < bestScore) {
+          bestScore = score;
+          best = {
+            kind: 'mantle',
+            targetTopY: c.maxY,
+            midPos: new THREE.Vector3(mx, c.maxY + 0.05, mz),
+            landingPos: new THREE.Vector3(lx, c.maxY, lz),
+            obstacleRec: c,
+          };
+        }
+      }
+    }
+    return best;
+  }
+
   public step(
     dt: number,
     playerPos: THREE.Vector3,
@@ -545,13 +880,16 @@ export class BunkerPhysics {
     const safeDt = Math.min(dt, 0.05);
 
     // Sync kinematic player capsule position AND real linear velocity so cannon-es transfers momentum!
-    const playerCenterY = Math.max(0.82, playerPos.y - playerHeight * 0.5);
-    this.playerBody.position.set(playerPos.x, playerCenterY, playerPos.z);
-    this.playerBody.velocity.set(playerVel.x, 0, playerVel.z);
+    if (this.playerActive) {
+      const playerCenterY = Math.max(0.82, playerPos.y - playerHeight * 0.5);
+      this.playerBody.position.set(playerPos.x, playerCenterY, playerPos.z);
+      this.playerBody.velocity.set(playerVel.x, 0, playerVel.z);
+    }
 
     // Wake nearby sleeping props and apply realistic directional contact kick when the player walks into them
-    const playerSpeed = Math.hypot(playerVel.x, playerVel.z);
+    const playerSpeed = this.playerActive ? Math.hypot(playerVel.x, playerVel.z) : 0;
     for (let i = 0; i < this.props.length; i++) {
+      if (!this.playerActive) break;
       const p = this.props[i];
       if (p.id === heldPropId) continue;
       const dx = p.body.position.x - playerPos.x;

@@ -1,28 +1,46 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { FXAAPass } from 'three/addons/postprocessing/FXAAPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { FullScreenQuad, Pass } from 'three/addons/postprocessing/Pass.js';
 import { BunkerAudio } from './audio';
 import { STATIONS } from './hideoutData';
-import { BunkerPhysics, DynamicProp } from './physics';
-import { BuiltHideout, buildHideoutScene } from './sceneBuilder';
+import { BunkerPhysics, DynamicProp, GROUP_DEFAULT } from './physics';
+import { HumanoidRagdoll } from './ragdoll';
+import { buildFactoryMap, BuiltFactoryMap, FACTORY_SPAWNS } from './factoryMap';
+import { FactoryAIManager } from './factoryAI';
+import { buildHideoutScene, BuiltHideout } from './sceneBuilder';
 import { createTextureLibrary, TextureLibrary } from './textures';
+import {
+  createTimeOfDayState,
+  evaluateTimeOfDay,
+  getLocalRealHour,
+} from './timeOfDay';
 import { buildTrueBodyRig, TrueBodyRig } from './trueBody';
 import {
+  AntiAliasingMode,
   EngineTelemetry,
+  FactorySpawnId,
+  FallReason,
   FireMode,
   GraphicsSettings,
   InteractTarget,
+  MapId,
+  ParkourAction,
+  ParkourHudState,
+  RagdollState,
   RangeHudStats,
   ReloadState,
   ReloadVariantId,
   StationId,
   StationLevels,
   StashItem,
+  WeaponHand,
   WeaponHudState,
   WeaponId,
 } from './types';
@@ -55,18 +73,22 @@ function bellCurve(a: number, peak: number, b: number, x: number): number {
   return 1 - smoothRange(peak, b, x);
 }
 
-// Clean Bodycam optical shader: mathematically bounded barrel fisheye (ZERO edge clamping/smear),
-// crisp subtle radial chromatic aberration only at outer corners, full-frame CAS sharpening,
-// high-contrast filmic S-curve with deep toe crush, subtle cool/warm split-tone, dramatic lens vignette
+// Full Bodycam optical & CMOS sensor shader:
+// bounded fisheye barrel distortion, peripheral lens softness, crisp radial chromatic aberration,
+// directional/radial camera motion blur, CAS sharpening, warm highlight halation, glass dust/glare,
+// muzzle-flash auto-exposure blowout, shadow-weighted ISO sensor noise, filmic split-tone & lens vignette.
 const NeuralClarityShader = {
   uniforms: {
     tDiffuse: { value: null },
     uResolution: { value: new THREE.Vector2(1280, 720) },
     uSharpness: { value: 0.72 },
-    uContrast: { value: 1.12 },
+    uContrast: { value: 1.16 },
     uGrain: { value: 0.0 },
-    uOptics: { value: 0.78 },
+    uOptics: { value: 0.85 },
     uTime: { value: 0 },
+    uFlash: { value: 0 },
+    uMotionVel: { value: new THREE.Vector2(0, 0) },
+    uLensEffects: { value: 1.0 },
   },
   vertexShader: /* glsl */ `
     varying vec2 vUv;
@@ -83,6 +105,9 @@ const NeuralClarityShader = {
     uniform float uGrain;
     uniform float uOptics;
     uniform float uTime;
+    uniform float uFlash;
+    uniform vec2 uMotionVel;
+    uniform float uLensEffects;
     varying vec2 vUv;
 
     float hash12(vec2 p) {
@@ -91,19 +116,33 @@ const NeuralClarityShader = {
       return fract((p3.x + p3.y) * p3.z);
     }
 
-    // Mathematically bounded barrel distortion: always maps [0,1]x[0,1] strictly inside [0,1]x[0,1]
-    // so edges NEVER clamp, stretch, or smear into stripes!
+    // Smooth bounded wide-angle bodycam fisheye (always strictly inside [0,1] -> zero edge smear!)
     vec2 barrelWarp(vec2 uv, float k, float aspect) {
       vec2 p = uv - 0.5;
       p.x *= aspect;
       float r2 = dot(p, p);
-      float strength = k * 0.18;
+      float strength = k * 0.25;
       float maxR2 = 0.25 * aspect * aspect + 0.25;
       float edgeScale = 1.0 / (1.0 + strength * maxR2);
       float radial = 1.0 + strength * r2;
       p = p * radial * edgeScale;
       p.x /= aspect;
       return p + 0.5;
+    }
+
+    // Subtle procedural micro-dust & smudge mask on outer bodycam protective glass
+    float lensDustMask(vec2 uv) {
+      vec2 g1 = uv * 42.0;
+      float n1 = hash12(floor(g1));
+      vec2 f1 = fract(g1) - 0.5;
+      float speck1 = smoothstep(0.968, 0.996, n1) * smoothstep(0.36, 0.04, length(f1));
+
+      vec2 g2 = uv * 19.0 + vec2(3.7, 9.1);
+      float n2 = hash12(floor(g2));
+      vec2 f2 = fract(g2) - 0.5;
+      float smudge = smoothstep(0.92, 0.99, n2) * smoothstep(0.48, 0.05, length(f2)) * 0.42;
+
+      return clamp(speck1 + smudge, 0.0, 1.0);
     }
 
     void main() {
@@ -115,8 +154,8 @@ const NeuralClarityShader = {
 
       vec2 uvCenter = barrelWarp(vUv, uOptics, aspect);
 
-      // Subtle, crisp optical chromatic aberration only at outer periphery (zero rainbow oil drums!)
-      float caAmt = uOptics * 0.0026 * pow(rNorm, 2.8);
+      // Subtle realistic optical chromatic aberration (zero RGB rainbow barcode on radiators or bars!)
+      float caAmt = uOptics * 0.0011 * pow(rNorm, 3.0);
       vec2 caDir = centered / max(0.001, length(centered));
       vec2 uvR = clamp(uvCenter + caDir * caAmt, vec2(0.001), vec2(0.999));
       vec2 uvB = clamp(uvCenter - caDir * caAmt, vec2(0.001), vec2(0.999));
@@ -126,7 +165,20 @@ const NeuralClarityShader = {
       col.g = texture2D(tDiffuse, uvCenter).g;
       col.b = texture2D(tDiffuse, uvB).b;
 
-      // Full-frame crisp Contrast-Adaptive Sharpening + local micro-contrast
+      // Subtle directional/radial camera motion blur (keeps center crosshair sharp!)
+      float mvLen = length(uMotionVel);
+      if (mvLen > 0.0004) {
+        float mbMask = mix(0.28, 1.0, smoothstep(0.16, 0.92, rNorm));
+        vec2 stepUv = uMotionVel * mbMask * 0.28;
+        vec3 acc = col * 0.32;
+        acc += texture2D(tDiffuse, clamp(uvCenter + stepUv * 0.5, vec2(0.001), vec2(0.999))).rgb * 0.22;
+        acc += texture2D(tDiffuse, clamp(uvCenter - stepUv * 0.5, vec2(0.001), vec2(0.999))).rgb * 0.22;
+        acc += texture2D(tDiffuse, clamp(uvCenter + stepUv, vec2(0.001), vec2(0.999))).rgb * 0.12;
+        acc += texture2D(tDiffuse, clamp(uvCenter - stepUv, vec2(0.001), vec2(0.999))).rgb * 0.12;
+        col = acc;
+      }
+
+      // Contrast-Adaptive Sharpening + peripheral wide-angle glass softness
       vec2 texel = 1.0 / max(uResolution, vec2(1.0));
       vec3 n = texture2D(tDiffuse, clamp(uvCenter + vec2(0.0, texel.y), vec2(0.001), vec2(0.999))).rgb;
       vec3 s = texture2D(tDiffuse, clamp(uvCenter - vec2(0.0, texel.y), vec2(0.001), vec2(0.999))).rgb;
@@ -137,30 +189,76 @@ const NeuralClarityShader = {
       vec3 minCol = min(min(n, s), min(e, min(w, col)));
       vec3 maxCol = max(max(n, s), max(e, max(w, col)));
       float localContrast = clamp(1.0 - dot(maxCol - minCol, vec3(0.333)), 0.0, 1.0);
-      col = clamp(col + (col - blur) * (uSharpness * 1.08 * localContrast + uSharpness * 0.24), 0.0, 1.0);
+      float edgeSoft = uOptics * smoothstep(0.62, 1.0, rNorm);
+      float sharpScale = mix(1.0, 0.18, edgeSoft);
+      col = clamp(col + (col - blur) * (uSharpness * 1.12 * localContrast + uSharpness * 0.24) * sharpScale, 0.0, 1.0);
 
-      // Natural photographic S-curve (soft shadow roll-off preserves real bounce-light detail!)
+      if (edgeSoft > 0.01) {
+        vec2 pOff = caDir * texel * (2.6 * edgeSoft);
+        vec3 pBlur = (
+          texture2D(tDiffuse, clamp(uvCenter + pOff, vec2(0.001), vec2(0.999))).rgb +
+          texture2D(tDiffuse, clamp(uvCenter - pOff, vec2(0.001), vec2(0.999))).rgb
+        ) * 0.5;
+        col = mix(col, pBlur, edgeSoft * 0.42);
+      }
+
+      // Warm halation + bright-light protective lens dust & subtle flare
+      if (uLensEffects > 0.01) {
+        float hRad = 0.016;
+        vec3 h1 = texture2D(tDiffuse, clamp(uvCenter + vec2(hRad, 0.0), vec2(0.001), vec2(0.999))).rgb;
+        vec3 h2 = texture2D(tDiffuse, clamp(uvCenter - vec2(hRad, 0.0), vec2(0.001), vec2(0.999))).rgb;
+        vec3 h3 = texture2D(tDiffuse, clamp(uvCenter + vec2(0.0, hRad * aspect), vec2(0.001), vec2(0.999))).rgb;
+        vec3 h4 = texture2D(tDiffuse, clamp(uvCenter - vec2(0.0, hRad * aspect), vec2(0.001), vec2(0.999))).rgb;
+        vec3 hAvg = (h1 + h2 + h3 + h4) * 0.25;
+        float hLum = dot(hAvg, vec3(0.2126, 0.7152, 0.0722));
+        float haloMask = max(hLum - 0.66, 0.0);
+        // Subtle warm CMOS sensor halation around ceiling lamps, windows & muzzle flashes
+        col += vec3(1.0, 0.58, 0.34) * haloMask * 0.32 * uLensEffects;
+
+        // Protective glass dust specks lit only by strong incident glare / muzzle blast
+        float dust = lensDustMask(vUv);
+        float lightHit = max(haloMask * 1.4, uFlash * 0.85);
+        col += (hAvg * 0.45 + vec3(0.92, 0.84, 0.72) * 0.55) * dust * lightHit * 0.19 * uLensEffects;
+      }
+
+      // Muzzle-flash CMOS auto-exposure blowout & warm lens veil
+      if (uFlash > 0.002) {
+        float fCenter = 1.0 - smoothstep(0.0, 0.95, rNorm) * 0.42;
+        col = col * (1.0 + uFlash * 0.72 * fCenter) + vec3(1.0, 0.74, 0.46) * (uFlash * 0.12 * fCenter);
+        col = clamp(col, 0.0, 1.0);
+      }
+
+      // Photographic Bodycam S-curve contrast
       float c = max(uContrast, 0.7);
-      float crush = 0.008 * clamp((c - 0.9) / 0.55, 0.0, 1.0);
+      float crush = 0.012 * clamp((c - 0.9) / 0.55, 0.0, 1.0);
       col = max((col - vec3(crush)) / max(0.001, 1.0 - crush), vec3(0.0));
       vec3 sLow = col * col * (3.0 - 2.0 * col);
-      float sStrength = clamp((c - 0.96) * 0.62, 0.0, 0.45);
+      float sStrength = clamp((c - 0.94) * 0.68, 0.0, 0.52);
       col = mix(col, sLow, sStrength);
-      col = pow(max(col, vec3(0.0)), vec3(mix(1.0, 1.06, clamp((c - 1.0) * 1.1, 0.0, 1.0))));
+      col = pow(max(col, vec3(0.0)), vec3(mix(1.0, 1.07, clamp((c - 1.0) * 1.15, 0.0, 1.0))));
 
-      // True-to-life natural color balance (no heavy artificial blue/yellow filter!)
+      // Filmic desaturated Bodycam palette with subtle cool-slate shadow toe & warm highlights
       float lum = dot(col, vec3(0.299, 0.587, 0.114));
-      col = mix(vec3(lum), col, 0.98);
+      float sat = mix(0.98, 0.89, uOptics);
+      col = mix(vec3(lum), col, sat);
+      float shadowW = 1.0 - smoothstep(0.0, 0.36, lum);
+      float hiW = smoothstep(0.55, 1.0, lum);
+      col += vec3(-0.012, 0.002, 0.016) * shadowW * uOptics;
+      col += vec3(0.016, 0.008, -0.01) * hiW * uOptics;
       col = clamp(col, 0.0, 1.0);
 
-      // Gentle optical corner vignette framing the lens naturally
-      float vig = 1.0 - smoothstep(0.50, 1.04, rNorm) * (0.18 + 0.30 * uOptics);
-      col *= clamp(vig, 0.38, 1.0);
+      // Rounded bodycam lens housing corner vignette
+      float vig = 1.0 - smoothstep(0.46, 1.02, rNorm) * (0.18 + 0.34 * uOptics);
+      col *= clamp(vig, 0.34, 1.0);
 
-      if (uGrain > 0.001) {
-        float midMask = smoothstep(0.06, 0.35, lum) * smoothstep(0.98, 0.55, lum);
-        float noise = hash12(gl_FragCoord.xy + fract(uTime * 1.37) * 97.0) - 0.5;
-        col = clamp(col + noise * uGrain * 0.045 * midMask, 0.0, 1.0);
+      // Dynamic low-light CMOS ISO sensor noise (noisier in deep shadows, clean in daylight!) + manual grain
+      float isoBase = uLensEffects * (0.018 + 0.014 * uOptics) * (1.0 - smoothstep(0.06, 0.52, lum));
+      float totalGrain = isoBase + uGrain * 0.048 * (0.45 + 0.55 * (1.0 - smoothstep(0.2, 0.88, lum)));
+      if (totalGrain > 0.001) {
+        float tSeed = fract(uTime * 1.91) * 113.0;
+        float nL = hash12(gl_FragCoord.xy + tSeed) - 0.5;
+        float nC = hash12(gl_FragCoord.xy * 0.5 + tSeed + 17.3) - 0.5;
+        col = clamp(col + vec3(nL + nC * 0.22, nL, nL - nC * 0.22) * totalGrain, 0.0, 1.0);
       }
 
       gl_FragColor = vec4(col, 1.0);
@@ -203,8 +301,8 @@ class EyeAdaptationPass extends Pass {
         tScene: { value: null },
         tPrevLum: { value: this.rtA.texture },
         uDt: { value: 0.016 },
-        uAdaptUp: { value: 3.6 },   // fast pupil constriction toward bright light/windows
-        uAdaptDown: { value: 1.0 }, // slower pupil dilation in dark shadows/range
+        uAdaptUp: { value: 2.35 },   // slightly slower iris stop-down for authentic bright-window flare
+        uAdaptDown: { value: 0.72 }, // slower human dark dilation in shadow corners
         uReset: { value: 1.0 },
       },
       vertexShader: /* glsl */ `
@@ -271,8 +369,8 @@ class EyeAdaptationPass extends Pass {
         tAdapt: { value: this.rtB.texture },
         uEnabled: { value: 1.0 },
         uTargetKey: { value: 0.18 },
-        uMinExp: { value: 0.58 },
-        uMaxExp: { value: 2.65 },
+        uMinExp: { value: 0.56 },
+        uMaxExp: { value: 2.85 },
       },
       vertexShader: /* glsl */ `
         varying vec2 vUv;
@@ -360,10 +458,13 @@ class BunkerSSAOPass extends Pass {
   private scene: THREE.Scene;
   private camera: THREE.PerspectiveCamera;
   private skipRoots: THREE.Object3D[];
+  private fgMaskRoots: THREE.Object3D[];
   private normalDepthRT: THREE.WebGLRenderTarget;
   private aoRT: THREE.WebGLRenderTarget;
   private aoBlurRT: THREE.WebGLRenderTarget;
+  private fgMaskRT: THREE.WebGLRenderTarget;
   private normalMat: THREE.MeshNormalMaterial;
+  private fgMaskMat: THREE.MeshBasicMaterial;
   private aoMat: THREE.ShaderMaterial;
   private blurMat: THREE.ShaderMaterial;
   private compMat: THREE.ShaderMaterial;
@@ -375,12 +476,20 @@ class BunkerSSAOPass extends Pass {
   private halfH = 360;
   public aoEnabled = true;
 
-  constructor(scene: THREE.Scene, camera: THREE.PerspectiveCamera, width: number, height: number, skipRoots: THREE.Object3D[]) {
+  constructor(
+    scene: THREE.Scene,
+    camera: THREE.PerspectiveCamera,
+    width: number,
+    height: number,
+    skipRoots: THREE.Object3D[],
+    fgMaskRoots: THREE.Object3D[] = [],
+  ) {
     super();
     this.needsSwap = true;
     this.scene = scene;
     this.camera = camera;
     this.skipRoots = skipRoots;
+    this.fgMaskRoots = fgMaskRoots;
 
     this.halfW = Math.max(1, Math.floor(width * 0.5));
     this.halfH = Math.max(1, Math.floor(height * 0.5));
@@ -410,8 +519,17 @@ class BunkerSSAOPass extends Pass {
     };
     this.aoRT = new THREE.WebGLRenderTarget(this.halfW, this.halfH, aoOpts);
     this.aoBlurRT = new THREE.WebGLRenderTarget(this.halfW, this.halfH, aoOpts);
+    this.fgMaskRT = new THREE.WebGLRenderTarget(this.halfW, this.halfH, {
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      format: THREE.RGBAFormat,
+      type: THREE.UnsignedByteType,
+      depthBuffer: true,
+      stencilBuffer: false,
+    });
 
-    this.normalMat = new THREE.MeshNormalMaterial({ side: THREE.FrontSide });
+    this.normalMat = new THREE.MeshNormalMaterial({ side: THREE.DoubleSide });
+    this.fgMaskMat = new THREE.MeshBasicMaterial({ color: 0xffffff, side: THREE.DoubleSide });
 
     this.aoMat = new THREE.ShaderMaterial({
       uniforms: {
@@ -422,9 +540,9 @@ class BunkerSSAOPass extends Pass {
         uFar: { value: camera.far },
         uAspect: { value: camera.aspect },
         uTanHalfFov: { value: Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5)) },
-        uRadius: { value: 0.62 },
-        uBias: { value: 0.032 },
-        uStrength: { value: 1.55 },
+        uRadius: { value: 0.52 },
+        uBias: { value: 0.036 },
+        uStrength: { value: 1.25 },
       },
       vertexShader: /* glsl */ `
         varying vec2 vUv;
@@ -507,14 +625,16 @@ class BunkerSSAOPass extends Pass {
             if (sRaw >= 0.9999) continue;
             float occZ = -linearDepth(sRaw);
             float delta = occZ - samplePos.z;
-            float rangeCheck = smoothstep(0.0, 1.0, uRadius / max(0.001, abs(pos.z - occZ)));
-            occ += smoothstep(uBias, uBias + uRadius * 0.16, delta) * rangeCheck;
+            float distSep = abs(pos.z - occZ);
+            float bias = uBias + d * 0.0045;
+            float rangeCheck = 1.0 - smoothstep(uRadius * 0.45, uRadius * 1.1, distSep);
+            occ += smoothstep(bias, bias + uRadius * 0.18, delta) * rangeCheck;
           }
 
           float ao = 1.0 - (occ / float(SAMPLES)) * uStrength;
           // Subtle distance fade so far background doesn't over-darken
           ao = mix(ao, 1.0, smoothstep(14.0, 26.0, d));
-          ao = clamp(ao, 0.12, 1.0);
+          ao = clamp(ao, 0.24, 1.0);
           gl_FragColor = vec4(ao, ao, ao, 1.0);
         }
       `,
@@ -525,6 +645,7 @@ class BunkerSSAOPass extends Pass {
     this.blurMat = new THREE.ShaderMaterial({
       uniforms: {
         tAO: { value: this.aoRT.texture },
+        tNormal: { value: this.normalDepthRT.texture },
         tDepth: { value: depthTex },
         uTexel: { value: new THREE.Vector2(1 / this.halfW, 1 / this.halfH) },
         uNear: { value: camera.near },
@@ -539,6 +660,7 @@ class BunkerSSAOPass extends Pass {
       `,
       fragmentShader: /* glsl */ `
         uniform sampler2D tAO;
+        uniform sampler2D tNormal;
         uniform sampler2D tDepth;
         uniform vec2 uTexel;
         uniform float uNear;
@@ -552,16 +674,19 @@ class BunkerSSAOPass extends Pass {
 
         void main() {
           float centerD = linearDepth(texture2D(tDepth, vUv).r);
+          vec3 centerN = normalize(texture2D(tNormal, vUv).rgb * 2.0 - 1.0 + vec3(0.0, 0.0, 1e-4));
           float sumAO = 0.0;
           float sumW = 0.0;
           for (int y = -2; y <= 2; y++) {
             for (int x = -2; x <= 2; x++) {
               vec2 uv = clamp(vUv + vec2(float(x), float(y)) * uTexel, vec2(0.001), vec2(0.999));
               float d = linearDepth(texture2D(tDepth, uv).r);
+              vec3 n = normalize(texture2D(tNormal, uv).rgb * 2.0 - 1.0 + vec3(0.0, 0.0, 1e-4));
               float dDiff = abs(d - centerD);
               float spatial = exp(-float(x * x + y * y) * 0.24);
-              float depthW = exp(-dDiff * 4.5);
-              float w = spatial * depthW;
+              float depthW = exp(-dDiff * 9.0);
+              float normW = pow(max(0.0, dot(centerN, n)), 8.0);
+              float w = spatial * depthW * max(0.02, normW);
               sumAO += texture2D(tAO, uv).r * w;
               sumW += w;
             }
@@ -578,8 +703,9 @@ class BunkerSSAOPass extends Pass {
       uniforms: {
         tDiffuse: { value: null },
         tAO: { value: this.aoBlurRT.texture },
+        tFgMask: { value: this.fgMaskRT.texture },
         uEnabled: { value: 1.0 },
-        uPower: { value: 1.35 },
+        uPower: { value: 1.18 },
       },
       vertexShader: /* glsl */ `
         varying vec2 vUv;
@@ -591,14 +717,17 @@ class BunkerSSAOPass extends Pass {
       fragmentShader: /* glsl */ `
         uniform sampler2D tDiffuse;
         uniform sampler2D tAO;
+        uniform sampler2D tFgMask;
         uniform float uEnabled;
         uniform float uPower;
         varying vec2 vUv;
 
         void main() {
           vec4 tex = texture2D(tDiffuse, vUv);
-          float ao = clamp(texture2D(tAO, vUv).r, 0.12, 1.0);
-          float mult = mix(1.0, pow(ao, uPower), uEnabled);
+          float ao = clamp(texture2D(tAO, vUv).r, 0.24, 1.0);
+          float fg = texture2D(tFgMask, vUv).r;
+          // Exclude foreground weapon/hands/body pixels so background wall AO never shows through them
+          float mult = mix(1.0, pow(ao, uPower), uEnabled * (1.0 - smoothstep(0.15, 0.65, fg)));
           gl_FragColor = vec4(tex.rgb * mult, tex.a);
         }
       `,
@@ -617,6 +746,7 @@ class BunkerSSAOPass extends Pass {
     this.normalDepthRT.setSize(this.halfW, this.halfH);
     this.aoRT.setSize(this.halfW, this.halfH);
     this.aoBlurRT.setSize(this.halfW, this.halfH);
+    this.fgMaskRT.setSize(this.halfW, this.halfH);
     this.aoMat.uniforms.uResolution.value.set(this.halfW, this.halfH);
     this.blurMat.uniforms.uTexel.value.set(1 / this.halfW, 1 / this.halfH);
   }
@@ -635,7 +765,7 @@ class BunkerSSAOPass extends Pass {
       this.blurMat.uniforms.uNear.value = this.camera.near;
       this.blurMat.uniforms.uFar.value = this.camera.far;
 
-      // Temporarily hide weapon viewmodel, body rig, dust, shafts & transparent decals from depth/normal
+      // Temporarily hide weapon viewmodel, body rig, dust, shafts, glass, lines & transparent decals from depth/normal
       this.hiddenTmp.length = 0;
       for (const r of this.skipRoots) {
         if (r.visible) {
@@ -645,7 +775,12 @@ class BunkerSSAOPass extends Pass {
       }
       this.scene.traverse((obj) => {
         if (!obj.visible) return;
-        if ((obj as THREE.Points).isPoints || (obj as THREE.Sprite).isSprite) {
+        if (
+          (obj as THREE.Points).isPoints ||
+          (obj as THREE.Sprite).isSprite ||
+          (obj as THREE.Line).isLine ||
+          (obj as THREE.LineSegments).isLineSegments
+        ) {
           obj.visible = false;
           this.hiddenTmp.push(obj);
           return;
@@ -653,7 +788,7 @@ class BunkerSSAOPass extends Pass {
         const mesh = obj as THREE.Mesh;
         if (mesh.isMesh) {
           const mat = mesh.material as THREE.Material;
-          if (mat && mat.transparent && !mat.depthWrite) {
+          if (mat && (mat.transparent || !mat.depthWrite)) {
             obj.visible = false;
             this.hiddenTmp.push(obj);
           }
@@ -674,26 +809,61 @@ class BunkerSSAOPass extends Pass {
       renderer.clear(true, true, false);
       renderer.render(this.scene, this.camera);
 
-      this.scene.overrideMaterial = prevOverride;
-      this.scene.background = prevBg;
-      this.scene.fog = prevFog;
-      renderer.shadowMap.autoUpdate = prevShadow;
-
+      // Restore hidden objects before foreground mask pass
       for (let i = 0; i < this.hiddenTmp.length; i++) {
         this.hiddenTmp[i].visible = true;
       }
       this.hiddenTmp.length = 0;
 
+      // Build lightweight half-res foreground mask for weaponRoot & trueBody so world AO never bleeds through them
+      if (this.fgMaskRoots.length > 0) {
+        const fgHidden: THREE.Object3D[] = [];
+        const activeFg = this.fgMaskRoots.filter((r) => r.visible);
+        if (activeFg.length > 0) {
+          this.scene.traverse((obj) => {
+            if (!obj.visible) return;
+            if (obj === this.camera || activeFg.includes(obj)) return;
+            if (obj.parent === this.scene || obj.parent === this.camera) {
+              obj.visible = false;
+              fgHidden.push(obj);
+            }
+          });
+          this.scene.overrideMaterial = this.fgMaskMat;
+          const prevClearColor = renderer.getClearColor(new THREE.Color());
+          const prevClearAlpha = renderer.getClearAlpha();
+          renderer.setClearColor(0x000000, 1);
+          renderer.setRenderTarget(this.fgMaskRT);
+          renderer.clear(true, true, false);
+          renderer.render(this.scene, this.camera);
+          renderer.setClearColor(prevClearColor, prevClearAlpha);
+          for (let i = 0; i < fgHidden.length; i++) {
+            fgHidden[i].visible = true;
+          }
+        } else {
+          const prevClearColor = renderer.getClearColor(new THREE.Color());
+          const prevClearAlpha = renderer.getClearAlpha();
+          renderer.setClearColor(0x000000, 1);
+          renderer.setRenderTarget(this.fgMaskRT);
+          renderer.clear(true, false, false);
+          renderer.setClearColor(prevClearColor, prevClearAlpha);
+        }
+      }
+
+      this.scene.overrideMaterial = prevOverride;
+      this.scene.background = prevBg;
+      this.scene.fog = prevFog;
+      renderer.shadowMap.autoUpdate = prevShadow;
+
       // 2. Compute half-res SSAO
       renderer.setRenderTarget(this.aoRT);
       this.aoQuad.render(renderer);
 
-      // 3. Bilateral edge-preserving blur
+      // 3. Bilateral edge- & normal-preserving blur
       renderer.setRenderTarget(this.aoBlurRT);
       this.blurQuad.render(renderer);
     }
 
-    // 4. Multiply SSAO directly onto linear HDR buffer
+    // 4. Multiply SSAO directly onto linear HDR buffer (masked off foreground weapon/body)
     this.compMat.uniforms.tDiffuse.value = readBuffer.texture;
     this.compMat.uniforms.uEnabled.value = this.aoEnabled ? 1.0 : 0.0;
 
@@ -711,7 +881,9 @@ class BunkerSSAOPass extends Pass {
     this.normalDepthRT.dispose();
     this.aoRT.dispose();
     this.aoBlurRT.dispose();
+    this.fgMaskRT.dispose();
     this.normalMat.dispose();
+    this.fgMaskMat.dispose();
     this.aoMat.dispose();
     this.blurMat.dispose();
     this.compMat.dispose();
@@ -727,16 +899,127 @@ const _moveDir = new THREE.Vector3();
 const _holdTarget = new THREE.Vector3();
 const _camDir = new THREE.Vector3();
 const _up = new THREE.Vector3(0, 1, 0);
+const _muzzleWorld = new THREE.Vector3();
+const _breechWorld = new THREE.Vector3();
+const _barrelDir = new THREE.Vector3();
+const _barrelQuat = new THREE.Quaternion();
+const _barrelRight = new THREE.Vector3();
+const _barrelUp = new THREE.Vector3();
+const _pelletDir = new THREE.Vector3();
+const _aimTargetWorld = new THREE.Vector3();
+const _aimTargetLocal = new THREE.Vector3();
+
+// Per-weapon physical ergonomics: controls how quickly the operator's arms
+// can drive the barrel onto the crosshair and how strongly flicks/recoil deflect it.
+const WEAPON_HANDLING: Record<
+  WeaponId,
+  {
+    stiffnessHip: number;
+    dampingHip: number;
+    stiffnessAds: number;
+    dampingAds: number;
+    maxAngVelHip: number;
+    maxAngVelAds: number;
+    lagScale: number;
+  }
+> = {
+  makarov: {
+    stiffnessHip: 78,
+    dampingHip: 9.2,
+    stiffnessAds: 165,
+    dampingAds: 17.5,
+    maxAngVelHip: 5.5,
+    maxAngVelAds: 7.0,
+    lagScale: 0.78,
+  },
+  ak74m: {
+    stiffnessHip: 56,
+    dampingHip: 7.4,
+    stiffnessAds: 138,
+    dampingAds: 15.2,
+    maxAngVelHip: 4.0,
+    maxAngVelAds: 5.4,
+    lagScale: 1.0,
+  },
+  toz34: {
+    stiffnessHip: 42,
+    dampingHip: 6.2,
+    stiffnessAds: 110,
+    dampingAds: 13.0,
+    maxAngVelHip: 3.1,
+    maxAngVelAds: 4.2,
+    lagScale: 1.28,
+  },
+  ksvk: {
+    stiffnessHip: 26,
+    dampingHip: 5.0,
+    stiffnessAds: 78,
+    dampingAds: 11.0,
+    maxAngVelHip: 1.9,
+    maxAngVelAds: 3.0,
+    lagScale: 1.75,
+  },
+};
+
+// Physical body recoil profiles per weapon (shared model for player & future NPC shooters)
+const BODY_RECOIL: Record<
+  WeaponId,
+  {
+    isShouldered: boolean;
+    bodyPushSpeed: number; // horizontal m/s knockback along -barrelDir
+    shoulderTwist: number; // yaw torque impulse from shoulder lever arm (rad)
+    torsoJolt: number;     // normalized impulse passed into TrueBodyRig.applyRecoil
+    camBackKick: number;   // physical chest/head jolt backward (m)
+    camRollKick: number;   // shoulder roll kick toward firing side (rad)
+    unbracedKnockdown?: boolean;
+  }
+> = {
+  makarov: {
+    isShouldered: false,
+    bodyPushSpeed: 0.12,
+    shoulderTwist: 0.008,
+    torsoJolt: 0.28,
+    camBackKick: 0.012,
+    camRollKick: 0.012,
+  },
+  ak74m: {
+    isShouldered: true,
+    bodyPushSpeed: 0.34,
+    shoulderTwist: 0.018,
+    torsoJolt: 0.62,
+    camBackKick: 0.026,
+    camRollKick: 0.022,
+  },
+  toz34: {
+    isShouldered: true,
+    bodyPushSpeed: 1.05,
+    shoulderTwist: 0.038,
+    torsoJolt: 1.28,
+    camBackKick: 0.056,
+    camRollKick: 0.048,
+  },
+  ksvk: {
+    isShouldered: true,
+    bodyPushSpeed: 2.65,
+    shoulderTwist: 0.085,
+    torsoJolt: 2.4,
+    camBackKick: 0.095,
+    camRollKick: 0.08,
+    unbracedKnockdown: true,
+  },
+};
 
 export interface EngineCallbacks {
   onInteractTarget: (target: InteractTarget | null) => void;
   onInteractPress: (target: InteractTarget) => void;
   onTelemetry: (t: EngineTelemetry) => void;
   onContextLost: () => void;
-  onShortcutToggle: (which: 'stash' | 'upgrades' | 'graphics' | 'help') => void;
+  onShortcutToggle: (which: 'stash' | 'upgrades' | 'graphics' | 'help' | 'time' | 'factory_map') => void;
   onPointerLockChange: (locked: boolean) => void;
   onHitMarker?: (isMetal: boolean) => void;
   onToast?: (msg: string) => void;
+  onTimeChange?: (hour: number) => void;
+  onFactoryExtract?: (extractId: string, extractLabel: string) => void;
 }
 
 export class HideoutEngine {
@@ -748,11 +1031,24 @@ export class HideoutEngine {
   private ssaoPass: BunkerSSAOPass | null = null;
   private bloomPass: UnrealBloomPass | null = null;
   private adaptPass: EyeAdaptationPass | null = null;
+  private smaaPass: SMAAPass | null = null;
+  private fxaaPass: FXAAPass | null = null;
   private clarityPass: ShaderPass | null = null;
+  private currentMsaaSamples = 0;
   private softAdaptExposureMult = 1.0;
   private textures: TextureLibrary;
+  private hideoutPhysics: BunkerPhysics;
+  private factoryPhysics: BunkerPhysics;
   private physics: BunkerPhysics;
   private built: BuiltHideout;
+  private factory: BuiltFactoryMap;
+  private factoryAI!: FactoryAIManager;
+  private activeMap: MapId = 'hideout';
+  private lastFactorySpawn: FactorySpawnId = 'forklifts';
+  private playerHp = 100;
+  private damageFlash = 0;
+  private hideoutRagdoll!: HumanoidRagdoll;
+  private factoryRagdoll!: HumanoidRagdoll;
   private audio: BunkerAudio;
   private callbacks: EngineCallbacks;
 
@@ -784,27 +1080,88 @@ export class HideoutEngine {
   // Interaction & physics grab
   private raycaster = new THREE.Raycaster();
   private shotRaycaster = new THREE.Raycaster();
+  private aimRaycaster = new THREE.Raycaster();
   private wallRaycaster = new THREE.Raycaster();
   private currentTarget: InteractTarget | null = null;
   private heldProp: DynamicProp | null = null;
 
-  // True Body operator rig + stress / breathing / camera feel
+  // True Body operator rig + reusable cannon-es skeletal ragdoll + stress / breathing / camera feel
   private trueBody: TrueBodyRig;
+  private ragdoll!: HumanoidRagdoll;
+  private ragdollState: RagdollState = 'standing';
+  private fallReason: FallReason = null;
+  private fallTimer = 0;
+  private fallImpactPlayed = false;
+  private recoverTimer = 0;
+  private recoverStartPos = new THREE.Vector3();
+  private recoverStartQuat = new THREE.Quaternion();
+  private recoverTargetPos = new THREE.Vector3();
+  private recoverTargetQuat = new THREE.Quaternion();
+  private recoverTargetYaw = 0;
+  private slipCooldown = 0;
+  private ragdollHeadPos = new THREE.Vector3();
+  private ragdollHeadQuat = new THREE.Quaternion();
+  private bipodDeployed = false;
+  private bipodAnim = 0;
+  private canBraceCache = false;
   private stress = 0;
   private breathPhase = 0;
   private heartbeatTimer = 0;
   private camRoll = 0;
   private prevYaw = 0;
+  private smoothYawVel = 0;
+  private prevPitch = 0;
+  private smoothPitchVel = 0;
+  private muzzleExpFlash = 0;
+  private camShake = 0;
+  private microTremorPhase = 0;
   private wallTuck = 0;
   private sprintTuck = 0;
   private reloadDipForBody = 0;
+
+  // Parkour mechanics, animation & run timer state
+  private parkourAction: ParkourAction = 'none';
+  private parkourTimer = 0;
+  private parkourDur = 0.4;
+  private parkourStartPos = new THREE.Vector3();
+  private parkourMidPos = new THREE.Vector3();
+  private parkourEndPos = new THREE.Vector3();
+  private parkourSlideDir = new THREE.Vector3(0, 0, -1);
+  private parkourSlideSpeed = 0;
+  private parkourSlideCooldown = 0;
+  private peakFallY = 0;
+  private currentSupportY = 0;
+  private parkourEyeOffset = 1.68;
+  private parkourRunActive = false;
+  private parkourElapsed = 0;
+  private parkourBestSec: number | null = (() => {
+    try {
+      const raw = localStorage.getItem('pince94_parkour_best');
+      const v = raw ? Number(raw) : NaN;
+      return Number.isFinite(v) && v > 0 ? v : null;
+    } catch {
+      return null;
+    }
+  })();
+  private parkourCheckpoint = 0;
+  private parkourHint: string | null = null;
+  private parkourLastFinishMsgTimer = 0;
+  private parkourTuckBlend = 0;
+  private parkourCamOffsetRoll = 0;
+  private parkourCamOffsetPitch = 0;
+  private parkourCamOffsetY = 0;
 
   // FPS Weapons & Shooting Range state
   private weaponRoot = new THREE.Group();
   private weaponViews: Record<WeaponId, BuiltWeaponView>;
   private equippedWeapon: WeaponId | null = null;
-  private ammoByWeapon: Record<WeaponId, number> = { makarov: 8, ak74m: 30, toz34: 2 };
-  private fireModeByWeapon: Record<WeaponId, FireMode> = { makarov: 'semi', ak74m: 'auto', toz34: 'semi' };
+  private ammoByWeapon: Record<WeaponId, number> = { makarov: 8, ak74m: 30, toz34: 2, ksvk: 5 };
+  private fireModeByWeapon: Record<WeaponId, FireMode> = {
+    makarov: 'semi',
+    ak74m: 'auto',
+    toz34: 'semi',
+    ksvk: 'semi',
+  };
   private fireCooldown = 0;
   private isFiring = false;
   private isAiming = false;
@@ -846,6 +1203,16 @@ export class HideoutEngine {
   private handLagVelZ = 0;
   private handRoll = 0;
   private handRollVel = 0;
+  private targetConvYaw = 0;
+  private targetConvPitch = 0;
+  private dominantHand: WeaponHand = 'right';
+  private handSide = 1; // smoothed +1 (right shoulder) .. -1 (left shoulder)
+  private bodyKickBack = 0;
+  private bodyKickBackVel = 0;
+  private bodyKickSide = 0;
+  private bodyKickSideVel = 0;
+  private bodyKickRoll = 0;
+  private bodyKickRollVel = 0;
   private pointerDownDist = 0;
   private pointerDownX = 0;
   private pointerDownY = 0;
@@ -863,12 +1230,13 @@ export class HideoutEngine {
   private worldDecals: THREE.Mesh[] = [];
   private sparkGeo = new THREE.BoxGeometry(0.025, 0.025, 0.025);
   private shellGeo = new THREE.CylinderGeometry(0.007, 0.007, 0.044, 6);
-  private decalGeo = new THREE.CircleGeometry(0.024, 8);
+  private decalGeo = new THREE.CircleGeometry(0.036, 10);
   private decalMat = new THREE.MeshBasicMaterial({
-    color: 0x151513,
+    color: 0x121210,
+    side: THREE.DoubleSide,
     polygonOffset: true,
-    polygonOffsetFactor: -3,
-    polygonOffsetUnits: -3,
+    polygonOffsetFactor: -4,
+    polygonOffsetUnits: -4,
   });
   private rangeHits = 0;
   private rangeShots = 0;
@@ -878,6 +1246,8 @@ export class HideoutEngine {
   // Active state mirrored from React
   private levels: StationLevels;
   private graphics: GraphicsSettings;
+  private timeHour = getLocalRealHour();
+  private todState = createTimeOfDayState();
 
   // Loop & perf
   private frameId = 0;
@@ -953,23 +1323,25 @@ export class HideoutEngine {
     // No global HemisphereLight / Sun / fake bounce DirectionalLights:
     // ONLY real cellar windows, hanging lamps, heater glow, and flashlight illuminate the room!
 
-    // Soft neutral-warm tactical FPS flashlight attached to camera
-    this.flashlight = new THREE.SpotLight(0xfff5e4, 24, 19, Math.PI / 5.5, 0.52, 1.7);
+    // Soft neutral-warm tactical FPS flashlight mounted ahead of receiver/sleeve so gun & hand never blow out white
+    this.flashlight = new THREE.SpotLight(0xfff4e0, 18, 19, Math.PI / 5.5, 0.54, 1.75);
     this.flashlight.castShadow = !this.isSoftwareGl;
     this.flashlight.shadow.mapSize.set(512, 512);
     this.flashlight.shadow.bias = -0.0008;
     this.camera.add(this.flashlight);
-    this.flashlight.position.set(0.18, -0.14, 0.05);
+    this.flashlight.position.set(0.16, -0.06, -0.62);
     this.camera.add(this.flashlightTarget);
-    this.flashlightTarget.position.set(0, -0.04, -5);
+    this.flashlightTarget.position.set(0, -0.04, -5.5);
     this.flashlight.target = this.flashlightTarget;
 
     // First-person weapon viewmodels mounted cleanly on camera
+    this.weaponRoot.rotation.order = 'YXZ';
     this.camera.add(this.weaponRoot);
     this.weaponViews = {
       makarov: buildWeaponViewModel('makarov'),
       ak74m: buildWeaponViewModel('ak74m'),
       toz34: buildWeaponViewModel('toz34'),
+      ksvk: buildWeaponViewModel('ksvk'),
     };
     for (const id of WEAPON_ORDER) {
       this.weaponViews[id].group.visible = false;
@@ -1003,13 +1375,36 @@ export class HideoutEngine {
     this.scene.add(this.trueBody.root);
     this.prevYaw = this.yaw;
 
-    // Textures, physics, audio, scene geometry
+    // Textures, isolated physics worlds (Hideout + Tarkov Factory), ragdolls, audio & geometry
     this.textures = createTextureLibrary(this.renderer);
-    this.physics = new BunkerPhysics();
-    this.physics.setDebugVisible(Boolean(this.graphics.showColliders));
+    this.hideoutPhysics = new BunkerPhysics('hideout');
+    this.factoryPhysics = new BunkerPhysics('factory');
+    this.physics = this.hideoutPhysics;
+    this.hideoutPhysics.setDebugVisible(Boolean(this.graphics.showColliders));
+    this.factoryPhysics.setDebugVisible(false);
+    this.hideoutRagdoll = new HumanoidRagdoll(
+      this.hideoutPhysics.world,
+      this.hideoutPhysics.getRagdollMaterial(),
+      this.hideoutPhysics.bounds,
+      GROUP_DEFAULT,
+      'hideout',
+    );
+    this.factoryRagdoll = new HumanoidRagdoll(
+      this.factoryPhysics.world,
+      this.factoryPhysics.getRagdollMaterial(),
+      this.factoryPhysics.bounds,
+      GROUP_DEFAULT,
+      'factory',
+    );
+    this.ragdoll = this.hideoutRagdoll;
+    this.hideoutRagdoll.setDebugVisible(Boolean(this.graphics.showColliders));
+    this.factoryRagdoll.setDebugVisible(false);
+    this.scene.add(this.hideoutRagdoll.debugGroup);
+    this.scene.add(this.factoryRagdoll.debugGroup);
+    this.scene.add(this.factoryPhysics.debugGroup);
     this.audio = new BunkerAudio();
     this.audio.setSettings(this.graphics.audioEnabled, this.graphics.masterVolume);
-    this.physics.onImpact = (sound, speed, pos) => {
+    const impactHandler = (sound: Parameters<NonNullable<BunkerPhysics['onImpact']>>[0], speed: number, pos?: { x: number; y: number; z: number }) => {
       this.audio.playImpact(sound, speed);
       if (pos && speed > 1.2) {
         const strength = Math.min(1.0, (speed - 1.1) / 5.2);
@@ -1037,24 +1432,49 @@ export class HideoutEngine {
         );
       }
     };
+    this.hideoutPhysics.onImpact = impactHandler;
+    this.factoryPhysics.onImpact = impactHandler;
 
-    this.built = buildHideoutScene(this.textures, this.physics);
+    this.built = buildHideoutScene(this.textures, this.hideoutPhysics);
     this.scene.add(this.built.root);
+    this.factory = buildFactoryMap(this.textures, this.factoryPhysics, this.isSoftwareGl, this.renderer);
+    this.factory.root.visible = false;
+    this.scene.add(this.factory.root);
+    this.factoryAI = new FactoryAIManager(this.factoryPhysics, this.isSoftwareGl);
+    this.factoryAI.root.visible = false;
+    this.scene.add(this.factoryAI.root);
     this.camera.add(this.built.atmosphere.flashlightCone);
     this.built.applyStationLevels(this.levels, initialStash);
     this.built.dustPoints.visible = this.graphics.dustEnabled;
 
     // Post-processing composer (GPU only; skipped on software WebGL for smooth frames)
     if (!this.isSoftwareGl) {
-      this.composer = new EffectComposer(this.renderer);
+      const pr = this.computePixelRatio();
+      const aaMode: AntiAliasingMode = this.graphics.antiAliasing ?? 'smaa_msaa';
+      this.currentMsaaSamples = this.getDesiredMsaaSamples(aaMode);
+      const composerTarget = new THREE.WebGLRenderTarget(w, h, {
+        type: THREE.HalfFloatType,
+        samples: this.currentMsaaSamples,
+      });
+      this.composer = new EffectComposer(this.renderer, composerTarget);
       this.composer.addPass(new RenderPass(this.scene, this.camera));
-      this.ssaoPass = new BunkerSSAOPass(this.scene, this.camera, w, h, [
-        this.weaponRoot,
-        this.trueBody.root,
-        this.muzzleFlash,
-        this.built.atmosphere.flashlightCone,
-        this.physics.debugGroup,
-      ]);
+      this.ssaoPass = new BunkerSSAOPass(
+        this.scene,
+        this.camera,
+        w,
+        h,
+        [
+          this.weaponRoot,
+          this.trueBody.root,
+          this.muzzleFlash,
+          this.built.atmosphere.flashlightCone,
+          this.hideoutPhysics.debugGroup,
+          this.factoryPhysics.debugGroup,
+          this.hideoutRagdoll.debugGroup,
+          this.factoryRagdoll.debugGroup,
+        ],
+        [this.weaponRoot, this.trueBody.root],
+      );
       this.ssaoPass.aoEnabled = this.graphics.ssaoEnabled ?? true;
       this.composer.addPass(this.ssaoPass);
       this.bloomPass = new UnrealBloomPass(new THREE.Vector2(w, h), 0.06, 0.18, 1.85);
@@ -1063,14 +1483,25 @@ export class HideoutEngine {
       this.adaptPass = new EyeAdaptationPass();
       this.adaptPass.adaptEnabled = this.graphics.eyeAdaptation ?? true;
       this.composer.addPass(this.adaptPass);
+      // SMAAPass operates in linear-srgb and must execute before OutputPass
+      this.smaaPass = new SMAAPass();
+      this.smaaPass.enabled = aaMode === 'smaa_msaa' || aaMode === 'smaa';
+      this.composer.addPass(this.smaaPass);
       this.composer.addPass(new OutputPass());
       this.clarityPass = new ShaderPass(NeuralClarityShader);
-      this.clarityPass.uniforms.uResolution.value.set(w * this.computePixelRatio(), h * this.computePixelRatio());
+      this.clarityPass.uniforms.uResolution.value.set(w * pr, h * pr);
       this.clarityPass.uniforms.uSharpness.value = this.graphics.sharpness;
-      this.clarityPass.uniforms.uContrast.value = this.graphics.contrast ?? 1.12;
+      this.clarityPass.uniforms.uContrast.value = this.graphics.contrast ?? 1.16;
       this.clarityPass.uniforms.uGrain.value = this.graphics.filmGrain;
-      this.clarityPass.uniforms.uOptics.value = this.graphics.bodycamOptics ?? 0.78;
+      this.clarityPass.uniforms.uOptics.value = this.graphics.bodycamOptics ?? 0.85;
+      this.clarityPass.uniforms.uLensEffects.value = (this.graphics.lensEffects ?? true) ? 1.0 : 0.0;
       this.composer.addPass(this.clarityPass);
+      // FXAAPass operates in sRGB (runs after OutputPass & barrel warp when selected)
+      this.fxaaPass = new FXAAPass();
+      this.fxaaPass.enabled = aaMode === 'fxaa';
+      this.composer.addPass(this.fxaaPass);
+      this.composer.setPixelRatio(pr);
+      this.composer.setSize(w, h);
       this.renderer.compile(this.scene, this.camera);
     }
 
@@ -1078,6 +1509,13 @@ export class HideoutEngine {
     this.updateCameraTransform(0);
     this.lastFrameTs = performance.now();
     this.tick();
+  }
+
+  private getDesiredMsaaSamples(mode: AntiAliasingMode): number {
+    if (this.isSoftwareGl || mode !== 'smaa_msaa') return 0;
+    const caps = this.renderer.capabilities;
+    if (!caps.isWebGL2) return 0;
+    return Math.min(4, caps.maxSamples || 0);
   }
 
   private computePixelRatio(): number {
@@ -1146,20 +1584,36 @@ export class HideoutEngine {
 
   public applyGraphics(next: GraphicsSettings): void {
     this.graphics = { ...next };
+    if (next.timeOfDayMode === 'manual' && typeof next.timeOfDayHour === 'number') {
+      this.timeHour = ((next.timeOfDayHour % 24) + 24) % 24;
+    } else if (next.timeOfDayMode === 'realtime') {
+      this.timeHour = getLocalRealHour();
+    }
     this.renderer.toneMappingExposure = next.exposure;
     this.renderer.shadowMap.enabled = !this.isSoftwareGl && next.shadowsEnabled;
     this.camera.fov = next.fov;
     this.camera.updateProjectionMatrix();
     this.built.dustPoints.visible = next.dustEnabled;
     this.physics.setDebugVisible(Boolean(next.showColliders));
+    this.ragdoll.setDebugVisible(Boolean(next.showColliders));
     this.audio.setSettings(next.audioEnabled, next.masterVolume);
 
     const w = Math.max(1, this.container.clientWidth);
     const h = Math.max(1, this.container.clientHeight);
     const pr = this.computePixelRatio();
+    const aaMode: AntiAliasingMode = next.antiAliasing ?? 'smaa_msaa';
     this.renderer.setPixelRatio(pr);
     this.renderer.setSize(w, h);
     if (this.composer) {
+      const desiredSamples = this.getDesiredMsaaSamples(aaMode);
+      if (desiredSamples !== this.currentMsaaSamples) {
+        this.currentMsaaSamples = desiredSamples;
+        const nextTarget = new THREE.WebGLRenderTarget(w, h, {
+          type: THREE.HalfFloatType,
+          samples: desiredSamples,
+        });
+        this.composer.reset(nextTarget);
+      }
       this.composer.setPixelRatio(pr);
       this.composer.setSize(w, h);
     }
@@ -1172,11 +1626,18 @@ export class HideoutEngine {
     if (this.adaptPass) {
       this.adaptPass.adaptEnabled = next.eyeAdaptation ?? true;
     }
+    if (this.smaaPass) {
+      this.smaaPass.enabled = aaMode === 'smaa_msaa' || aaMode === 'smaa';
+    }
+    if (this.fxaaPass) {
+      this.fxaaPass.enabled = aaMode === 'fxaa';
+    }
     if (this.clarityPass) {
       this.clarityPass.uniforms.uSharpness.value = next.sharpness;
-      this.clarityPass.uniforms.uContrast.value = next.contrast ?? 1.12;
+      this.clarityPass.uniforms.uContrast.value = next.contrast ?? 1.16;
       this.clarityPass.uniforms.uGrain.value = next.filmGrain;
-      this.clarityPass.uniforms.uOptics.value = next.bodycamOptics ?? 0.78;
+      this.clarityPass.uniforms.uOptics.value = next.bodycamOptics ?? 0.85;
+      this.clarityPass.uniforms.uLensEffects.value = (next.lensEffects ?? true) ? 1.0 : 0.0;
       this.clarityPass.uniforms.uResolution.value.set(w * pr, h * pr);
     }
   }
@@ -1192,13 +1653,133 @@ export class HideoutEngine {
       range: { x: 13.2, z: -5.85, yaw: -Math.PI / 2, pitch: -0.04 },
     };
     const s = spots[stationId];
-    this.playerPos.set(s.x, this.crouching ? 1.12 : 1.68, s.z);
+    this.parkourAction = 'none';
+    this.currentSupportY = 0;
+    this.peakFallY = 0;
+    this.parkourEyeOffset = this.crouching ? 1.1 : 1.68;
+    this.playerPos.set(s.x, this.parkourEyeOffset, s.z);
     this.yaw = s.yaw;
     this.pitch = s.pitch;
     this.playerVel.set(0, 0, 0);
     if (stationId === 'range' && !this.equippedWeapon) {
       this.equipWeapon('ak74m');
     }
+  }
+
+  public teleportToParkour(): void {
+    const start = this.built.parkourCourse.startSpawn;
+    this.parkourAction = 'none';
+    this.parkourTimer = 0;
+    this.crouching = false;
+    this.bipodDeployed = false;
+    this.onGround = true;
+    this.currentSupportY = 0;
+    this.peakFallY = 0;
+    this.parkourEyeOffset = 1.68;
+    this.playerPos.set(start.x, 1.68, start.z);
+    this.yaw = start.yaw;
+    this.pitch = start.pitch;
+    this.playerVel.set(0, 0, 0);
+    this.parkourRunActive = true;
+    this.parkourElapsed = 0;
+    this.parkourCheckpoint = 0;
+    this.parkourHint = this.built.parkourCourse.checkpoints[0]?.hint ?? null;
+    this.built.parkourCourse.setActiveCheckpoint(0, true);
+    this.audio.unlock();
+    this.audio.playCheckpoint();
+    this.callbacks.onToast?.('Parkour pálya indítva! Shift: futás · Space: ugrás/vault · C: csúszás');
+  }
+
+  private getCurrentEyeHeight(): number {
+    if (this.parkourAction === 'slide') return 0.72;
+    if (this.parkourAction === 'roll') return 0.78;
+    if (this.bipodDeployed) return 0.92;
+    if (this.crouching) return 1.1;
+    return 1.68;
+  }
+
+  private triggerVaultOrMantle(cand: {
+    kind: 'vault' | 'mantle';
+    targetTopY: number;
+    midPos: THREE.Vector3;
+    landingPos: THREE.Vector3;
+  }): void {
+    this.bipodDeployed = false;
+    this.crouching = false;
+    this.isAiming = false;
+    this.parkourAction = cand.kind;
+    this.parkourTimer = 0;
+    this.parkourDur = cand.kind === 'vault' ? 0.42 : 0.54;
+    this.parkourStartPos.copy(this.playerPos);
+    const eyeH = 1.68;
+    this.parkourMidPos.set(cand.midPos.x, cand.midPos.y + eyeH * 0.88, cand.midPos.z);
+    this.parkourEndPos.set(cand.landingPos.x, cand.landingPos.y + eyeH, cand.landingPos.z);
+    this.onGround = false;
+    this.peakFallY = cand.landingPos.y;
+    this.stress = Math.min(1, this.stress + 0.08);
+    if (cand.kind === 'vault') this.audio.playVault();
+    else this.audio.playMantle();
+  }
+
+  private triggerSlide(): void {
+    const hSpeed = Math.hypot(this.playerVel.x, this.playerVel.z);
+    if (hSpeed > 0.2) {
+      this.parkourSlideDir.set(this.playerVel.x / hSpeed, 0, this.playerVel.z / hSpeed);
+    } else {
+      this.parkourSlideDir.set(-Math.sin(this.yaw), 0, -Math.cos(this.yaw));
+    }
+    this.bipodDeployed = false;
+    this.crouching = true;
+    this.isAiming = false;
+    this.parkourAction = 'slide';
+    this.parkourTimer = 0;
+    this.parkourDur = 0.78;
+    this.parkourSlideSpeed = Math.max(6.4, Math.min(7.8, hSpeed + 1.8));
+    this.parkourSlideCooldown = 0.92;
+    this.stress = Math.min(1, this.stress + 0.07);
+    this.audio.playSlideStart();
+    const p = new THREE.Vector3(this.playerPos.x, this.currentSupportY + 0.08, this.playerPos.z);
+    this.built.atmosphere.spawnDustBurst(p, new THREE.Vector3(0, 1, 0), 6, 0.18, 0.65, 0xc8bfa9, 0.26, 0.8, 1.8, 0.12);
+  }
+
+  private triggerLandingRoll(dropHeight: number): void {
+    this.parkourAction = 'roll';
+    this.parkourTimer = 0;
+    this.parkourDur = 0.56;
+    this.isAiming = false;
+    this.crouching = false;
+    this.audio.playLandingRoll();
+    const p = new THREE.Vector3(this.playerPos.x, this.currentSupportY + 0.08, this.playerPos.z);
+    this.built.atmosphere.spawnDustBurst(
+      p,
+      new THREE.Vector3(0, 1, 0),
+      12,
+      0.28,
+      1.15,
+      0xc9c0b0,
+      0.38,
+      1.05,
+      2.3,
+      0.16,
+    );
+    this.built.atmosphere.spawnGritBurst(p, new THREE.Vector3(0, 1, 0), 20, 1.5, 2.2, 0.6, 1.6);
+    if (dropHeight > 2.0) {
+      this.callbacks.onToast?.(`Taktikai gurulás! (${dropHeight.toFixed(1)} m)`);
+    }
+  }
+
+  private getParkourHudState(): ParkourHudState {
+    const inside = this.built.parkourCourse.isInsideCourse(this.playerPos);
+    return {
+      active: inside || this.parkourRunActive || this.parkourAction !== 'none' || this.parkourLastFinishMsgTimer > 0,
+      action: this.parkourAction,
+      running: this.parkourRunActive,
+      elapsedSec: this.parkourElapsed,
+      bestSec: this.parkourBestSec,
+      checkpoint: this.parkourCheckpoint,
+      totalCheckpoints: this.built.parkourCourse.checkpoints.length,
+      hint: this.parkourHint,
+    };
   }
 
   private resetWeaponParts(id: WeaponId): void {
@@ -1234,6 +1815,8 @@ export class HideoutEngine {
       this.resetWeaponParts(this.equippedWeapon);
     }
     this.equippedWeapon = id;
+    this.bipodDeployed = false;
+    this.bipodAnim = 0;
     this.reloading = false;
     this.reloadElapsed = 0;
     this.reloadState = null;
@@ -1249,6 +1832,13 @@ export class HideoutEngine {
     if (id) {
       const spec = WEAPON_SPECS[id];
       this.weaponRoot.position.set(spec.hipPos[0], spec.hipPos[1] - 0.14, spec.hipPos[2]);
+      // Start slightly low-ready so the operator physically raises the barrel onto the crosshair
+      this.freeAimYaw = 0.08;
+      this.freeAimPitch = -0.24;
+      this.freeAimYawVel = 0;
+      this.freeAimPitchVel = 0;
+      this.recoilKickZ = 0;
+      this.recoilRotX = 0;
     }
   }
 
@@ -1322,6 +1912,7 @@ export class HideoutEngine {
     if (!this.equippedWeapon) return null;
     const spec = WEAPON_SPECS[this.equippedWeapon];
     const progress = this.reloading ? Math.min(1, this.reloadElapsed / Math.max(0.01, this.reloadTotal)) : 0;
+    const isScoped = Boolean(spec.id === 'ksvk' && this.adsBlend > 0.65 && this.ragdollState === 'standing');
     return {
       weaponId: this.equippedWeapon,
       name: spec.name,
@@ -1336,7 +1927,138 @@ export class HideoutEngine {
       reloadProgress: progress,
       stress: this.stress,
       aiming: this.isAiming,
+      requiresBrace: Boolean(spec.requiresBrace),
+      bipodDeployed: this.bipodDeployed,
+      canBrace: this.canBraceCache,
+      scoped: isScoped,
     };
+  }
+
+  private checkBraceSupport(): boolean {
+    if (!this.onGround || this.ragdollState !== 'standing') return false;
+    // Crouching plants bipod firmly on the concrete floor
+    if (this.crouching) return true;
+    // Otherwise allow bracing on low cover, benches, crates, tables or the shooting range counter
+    const fwdX = -Math.sin(this.yaw);
+    const fwdZ = -Math.cos(this.yaw);
+    const probeX = this.playerPos.x + fwdX * 0.78;
+    const probeZ = this.playerPos.z + fwdZ * 0.78;
+    for (const rec of this.physics.staticRecords) {
+      if (!rec.active) continue;
+      if (rec.maxY < 0.42 || rec.maxY > 1.38) continue;
+      if (probeX >= rec.minX - 0.35 && probeX <= rec.maxX + 0.35 && probeZ >= rec.minZ - 0.35 && probeZ <= rec.maxZ + 0.35) {
+        return true;
+      }
+    }
+    for (const prop of this.physics.props) {
+      if (prop.mass < 6) continue;
+      const dx = prop.body.position.x - probeX;
+      const dz = prop.body.position.z - probeZ;
+      if (Math.hypot(dx, dz) < prop.approxRadius + 0.38 && prop.body.position.y > 0.25 && prop.body.position.y < 1.25) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  public toggleBipod(): void {
+    if (this.ragdollState !== 'standing') return;
+    if (!this.equippedWeapon || !WEAPON_SPECS[this.equippedWeapon].requiresBrace) return;
+    if (this.bipodDeployed) {
+      this.bipodDeployed = false;
+      this.audio.playBipodToggle(false);
+      this.callbacks.onToast?.('Villa behajtva');
+      return;
+    }
+    if (!this.checkBraceSupport()) {
+      this.audio.playClick();
+      this.callbacks.onToast?.('Guggolj le (C) vagy állj asztal/fedezék mellé a letámasztáshoz!');
+      return;
+    }
+    this.bipodDeployed = true;
+    this.playerVel.x *= 0.15;
+    this.playerVel.z *= 0.15;
+    this.audio.playBipodToggle(true);
+    this.callbacks.onToast?.('KSVK-94 letámasztva (Z: feloldás)');
+  }
+
+  public triggerKnockdown(
+    reason: 'recoil' | 'slip',
+    impulseDir: THREE.Vector3,
+    impulseStrength: number,
+    hand?: WeaponHand,
+    slipSide?: 'left' | 'right',
+  ): void {
+    if (this.ragdollState !== 'standing') return;
+    this.ragdollState = 'falling';
+    this.fallReason = reason;
+    this.fallTimer = 0;
+    this.fallImpactPlayed = false;
+    this.bipodDeployed = false;
+    this.isAiming = false;
+    this.isFiring = false;
+    this.reloading = false;
+    this.stress = Math.min(1, this.stress + (reason === 'recoil' ? 0.52 : 0.42));
+
+    if (this.heldProp) {
+      this.physics.setPropHeld(this.heldProp, false);
+      this.heldProp = null;
+    }
+
+    const eyeH = this.crouching ? 1.1 : 1.68;
+    const feetPos = new THREE.Vector3(this.playerPos.x, Math.max(0, this.playerPos.y - eyeH), this.playerPos.z);
+
+    this.physics.setPlayerActive(false);
+    this.ragdoll.activate({
+      feetPos,
+      yaw: this.yaw,
+      pitch: this.pitch,
+      crouching: this.crouching,
+      baseVelocity: this.playerVel,
+      reason,
+      impulseDir,
+      impulseStrength,
+      hand,
+      slipSide,
+    });
+    this.trueBody.syncFromRagdoll(this.ragdoll);
+  }
+
+  private startRecovery(): void {
+    if (this.ragdollState !== 'down') return;
+    this.ragdollState = 'recovering';
+    this.recoverTimer = 0;
+    this.slipCooldown = 1.65;
+    this.audio.playGetUp();
+
+    this.ragdoll.getHeadCameraPose(this.recoverStartPos, this.recoverStartQuat, 0);
+    const recoverYaw = this.ragdoll.getRecoveryPose(this.recoverTargetPos);
+    const pelvisPos = this.ragdoll.bones.pelvis.body.position;
+    const recoverFloorY = this.physics.getSupportHeight(
+      this.recoverTargetPos.x,
+      this.recoverTargetPos.z,
+      pelvisPos.y + 0.6,
+      0.38,
+      0.55,
+    );
+    const standEye = 1.68;
+    this.recoverTargetPos.y = recoverFloorY + standEye;
+    this.currentSupportY = recoverFloorY;
+    this.recoverTargetYaw = recoverYaw;
+    this.recoverTargetQuat.setFromEuler(new THREE.Euler(-0.04, recoverYaw, 0, 'YXZ'));
+    this.crouching = false;
+
+    this.ragdoll.deactivate();
+    this.trueBody.resetFromRagdoll();
+    this.physics.setPlayerActive(true);
+    this.playerPos.copy(this.recoverTargetPos);
+    this.playerVel.set(0, 0, 0);
+    this.physics.resolvePlayerPosition(this.playerPos, 0.38, standEye, this.playerVel);
+    this.recoverTargetPos.copy(this.playerPos);
+    this.yaw = this.recoverTargetYaw;
+    this.pitch = -0.04;
+    this.onGround = true;
+    this.fallReason = null;
   }
 
   public toggleFlashlight(): void {
@@ -1346,10 +2068,24 @@ export class HideoutEngine {
     this.audio.playClick();
   }
 
+  public toggleDominantHand(): void {
+    this.dominantHand = this.dominantHand === 'right' ? 'left' : 'right';
+    this.audio.unlock();
+    this.audio.playClick();
+    this.callbacks.onToast?.(
+      this.dominantHand === 'right' ? 'Tartás: Jobb kéz / jobb váll (X)' : 'Tartás: Bal kéz / bal váll (X)',
+    );
+  }
+
+  public setDominantHand(hand: WeaponHand): void {
+    this.dominantHand = hand;
+  }
+
   public toggleColliderDebug(): boolean {
     const next = !this.graphics.showColliders;
     this.graphics = { ...this.graphics, showColliders: next };
     this.physics.setDebugVisible(next);
+    this.ragdoll.setDebugVisible(next);
     return next;
   }
 
@@ -1358,9 +2094,136 @@ export class HideoutEngine {
     this.physics.resetProps();
   }
 
+  public travelToFactory(spawnId: FactorySpawnId = 'forklifts'): void {
+    const sp = FACTORY_SPAWNS.find((s) => s.id === spawnId) ?? FACTORY_SPAWNS[0];
+    if (this.heldProp) {
+      this.physics.setPropHeld(this.heldProp, false);
+      this.heldProp = null;
+    }
+    this.activeMap = 'factory';
+    this.lastFactorySpawn = sp.id;
+    this.playerHp = 100;
+    this.damageFlash = 0;
+    this.built.root.visible = false;
+    this.factory.root.visible = true;
+    this.factoryAI.root.visible = true;
+    this.factoryAI.resetAll();
+    this.physics = this.factoryPhysics;
+    this.ragdoll = this.factoryRagdoll;
+    const showDbg = Boolean(this.graphics.showColliders);
+    this.hideoutPhysics.setDebugVisible(false);
+    this.hideoutRagdoll.setDebugVisible(false);
+    this.factoryPhysics.setDebugVisible(showDbg);
+    this.factoryRagdoll.setDebugVisible(showDbg);
+    this.camera.far = 160;
+    this.camera.updateProjectionMatrix();
+    const fog = this.scene.fog as THREE.FogExp2;
+    fog.density = 0.0095;
+
+    this.ragdollState = 'standing';
+    this.parkourAction = 'none';
+    this.parkourRunActive = false;
+    this.bipodDeployed = false;
+    this.playerPos.set(sp.pos[0], sp.pos[1], sp.pos[2]);
+    this.currentSupportY = sp.pos[1] - 1.68;
+    this.peakFallY = this.currentSupportY;
+    this.playerVel.set(0, 0, 0);
+    this.yaw = sp.yaw;
+    this.prevYaw = sp.yaw;
+    this.pitch = -0.02;
+    this.onGround = true;
+    this.crouching = false;
+    this.currentTarget = null;
+    this.callbacks.onInteractTarget(null);
+    this.clearDecals();
+    this.audio.unlock();
+    this.callbacks.onToast?.(`Factory · ${sp.label}`);
+  }
+
+  private respawnPlayerInFactory(): void {
+    const sp = FACTORY_SPAWNS.find((s) => s.id === this.lastFactorySpawn) ?? FACTORY_SPAWNS[0];
+    this.ragdoll.deactivate();
+    this.ragdollState = 'standing';
+    this.parkourAction = 'none';
+    this.playerHp = 100;
+    this.damageFlash = 0.85;
+    this.stress = 0.2;
+    this.playerPos.set(sp.pos[0], sp.pos[1], sp.pos[2]);
+    this.currentSupportY = sp.pos[1] - 1.68;
+    this.peakFallY = this.currentSupportY;
+    this.playerVel.set(0, 0, 0);
+    this.yaw = sp.yaw;
+    this.prevYaw = sp.yaw;
+    this.pitch = -0.02;
+    this.onGround = true;
+    this.crouching = false;
+    this.clearDecals();
+    this.callbacks.onToast?.(`Elesett! Újraéledés: ${sp.label}`);
+  }
+
+  public returnToHideout(extractLabel?: string): void {
+    if (this.heldProp) {
+      this.physics.setPropHeld(this.heldProp, false);
+      this.heldProp = null;
+    }
+    this.activeMap = 'hideout';
+    this.playerHp = 100;
+    this.damageFlash = 0;
+    this.factory.root.visible = false;
+    this.factoryAI.root.visible = false;
+    this.factoryAI.deactivateRagdolls();
+    this.built.root.visible = true;
+    this.physics = this.hideoutPhysics;
+    this.ragdoll = this.hideoutRagdoll;
+    const showDbg = Boolean(this.graphics.showColliders);
+    this.factoryPhysics.setDebugVisible(false);
+    this.factoryRagdoll.setDebugVisible(false);
+    this.hideoutPhysics.setDebugVisible(showDbg);
+    this.hideoutRagdoll.setDebugVisible(showDbg);
+    this.camera.far = 60;
+    this.camera.updateProjectionMatrix();
+    const fog = this.scene.fog as THREE.FogExp2;
+    fog.density = 0.02;
+
+    this.ragdollState = 'standing';
+    this.parkourAction = 'none';
+    this.bipodDeployed = false;
+    this.playerPos.set(0, 1.68, -4.6);
+    this.currentSupportY = 0;
+    this.peakFallY = 0;
+    this.playerVel.set(0, 0, 0);
+    this.yaw = Math.PI;
+    this.prevYaw = Math.PI;
+    this.pitch = -0.04;
+    this.onGround = true;
+    this.crouching = false;
+    this.currentTarget = null;
+    this.callbacks.onInteractTarget(null);
+    this.clearDecals();
+    if (extractLabel) {
+      this.callbacks.onToast?.(`Kivonulás kész: ${extractLabel} → Pince-94`);
+    } else {
+      this.callbacks.onToast?.('Visszatértél a Pince-94 búvóhelyre.');
+    }
+  }
+
+  private clearDecals(): void {
+    while (this.worldDecals.length > 0) {
+      this.scene.remove(this.worldDecals.pop()!);
+    }
+  }
+
+  public getActiveMap(): MapId {
+    return this.activeMap;
+  }
+
   private getCurrentZoneName(): string {
+    if (this.activeMap === 'factory') {
+      return this.factory.zoneNameAt(this.playerPos);
+    }
     const x = this.playerPos.x;
     const z = this.playerPos.z;
+    if (this.built.parkourCourse.isInsideCourse(this.playerPos)) return 'Parkour kiképző pálya';
     if (x > 11.4 && z >= -8.7 && z <= -3.0) return 'Pincei lőtér (5–15 m)';
     if (x < -5.5 && z > 3.6) return 'Generátor fülke';
     if (x < -6.5) return 'Raktár (Stash)';
@@ -1389,19 +2252,38 @@ export class HideoutEngine {
       this.callbacks.onShortcutToggle('help');
       return;
     }
+    if (e.code === 'KeyN') {
+      this.callbacks.onShortcutToggle('time');
+      return;
+    }
+    if (e.code === 'KeyM') {
+      this.callbacks.onShortcutToggle('factory_map');
+      return;
+    }
     if (this.inputBlocked) return;
 
     this.keys.add(e.code);
+    if (this.ragdollState !== 'standing') {
+      if (this.ragdollState === 'down' && (e.code === 'Space' || e.code === 'KeyW' || e.code === 'KeyE')) {
+        this.startRecovery();
+      }
+      return;
+    }
+
     if (e.code === 'Digit1') {
       this.equipWeapon('makarov');
     } else if (e.code === 'Digit2') {
       this.equipWeapon('ak74m');
     } else if (e.code === 'Digit3') {
       this.equipWeapon('toz34');
+    } else if (e.code === 'Digit4') {
+      this.equipWeapon('ksvk');
     } else if (e.code === 'Digit0' || e.code === 'KeyQ') {
       if (this.equippedWeapon) this.equipWeapon(null);
     } else if (e.code === 'KeyR') {
       this.startReload();
+    } else if (e.code === 'KeyZ') {
+      this.toggleBipod();
     } else if (e.code === 'KeyV' && this.equippedWeapon && WEAPON_SPECS[this.equippedWeapon].canToggleAuto) {
       const next: FireMode = this.fireModeByWeapon[this.equippedWeapon] === 'auto' ? 'semi' : 'auto';
       this.fireModeByWeapon[this.equippedWeapon] = next;
@@ -1413,14 +2295,67 @@ export class HideoutEngine {
       this.resetRange();
     } else if (e.code === 'KeyF') {
       this.toggleFlashlight();
+    } else if (e.code === 'KeyX') {
+      this.toggleDominantHand();
     } else if (e.code === 'KeyK') {
       this.toggleColliderDebug();
+    } else if (e.code === 'BracketLeft' || e.code === 'BracketRight') {
+      const delta = e.code === 'BracketRight' ? 1.0 : -1.0;
+      this.timeHour = ((this.timeHour + delta) % 24 + 24) % 24;
+      this.graphics = { ...this.graphics, timeOfDayMode: 'manual', timeOfDayHour: this.timeHour };
+      evaluateTimeOfDay(this.timeHour, this.todState);
+      this.callbacks.onTimeChange?.(this.timeHour);
+      this.callbacks.onToast?.(`Napszak: ${this.todState.formattedClock} · ${this.todState.label}`);
     } else if (e.code === 'KeyC' || e.code === 'ControlLeft') {
+      if (this.parkourAction === 'vault' || this.parkourAction === 'mantle' || this.parkourAction === 'roll') {
+        return;
+      }
+      const hSpeed = Math.hypot(this.playerVel.x, this.playerVel.z);
+      if (this.onGround && hSpeed >= 3.55 && this.parkourSlideCooldown <= 0 && !this.crouching) {
+        this.triggerSlide();
+        return;
+      }
+      if (this.crouching) {
+        // Prevent standing up if directly under a low slide-under hazard duct
+        const feetY = this.currentSupportY;
+        const ceilY = this.physics.ceilingClearanceAt(this.playerPos.x, this.playerPos.z, feetY, 0.38);
+        if (ceilY - feetY < 1.74) {
+          return;
+        }
+      }
+      if (this.bipodDeployed && this.crouching) this.bipodDeployed = false;
       this.crouching = !this.crouching;
-    } else if (e.code === 'Space' && this.onGround) {
-      this.playerVel.y = 5.4;
-      this.onGround = false;
+    } else if (e.code === 'Space') {
       this.audio.unlock();
+      // Slide-jump cancel into energetic sprint leap
+      if (this.parkourAction === 'slide') {
+        const feetY = this.currentSupportY;
+        const ceilY = this.physics.ceilingClearanceAt(this.playerPos.x, this.playerPos.z, feetY, 0.38);
+        if (ceilY - feetY >= 1.74) {
+          this.parkourAction = 'none';
+          this.crouching = false;
+          this.playerVel.y = 5.8;
+          this.onGround = false;
+          this.audio.playVault();
+        }
+        return;
+      }
+      if (this.parkourAction !== 'none') return;
+
+      // Try vault or ledge mantle first when facing an obstacle/platform
+      _forward.set(-Math.sin(this.yaw), 0, -Math.cos(this.yaw));
+      const eyeH = this.getCurrentEyeHeight();
+      const cand = this.physics.detectVaultOrMantle(this.playerPos, eyeH, _forward, 0.38);
+      if (cand) {
+        this.triggerVaultOrMantle(cand);
+        return;
+      }
+
+      if (this.onGround) {
+        if (this.bipodDeployed) this.bipodDeployed = false;
+        this.playerVel.y = 5.85;
+        this.onGround = false;
+      }
     } else if (e.code === 'KeyE') {
       if (this.heldProp) {
         this.physics.setPropHeld(this.heldProp, false);
@@ -1432,6 +2367,9 @@ export class HideoutEngine {
       if (this.currentTarget) {
         if (this.currentTarget.kind === 'prop') {
           this.toggleGrabProp(this.currentTarget.id);
+        } else if (this.currentTarget.kind === 'extract' && this.currentTarget.extractId) {
+          this.audio.playUpgrade();
+          this.callbacks.onFactoryExtract?.(this.currentTarget.extractId, this.currentTarget.label);
         } else if (this.currentTarget.kind === 'range_control') {
           if (this.currentTarget.action === 'cycle_dist') this.cycleRangeDistance();
           else if (this.currentTarget.action === 'reset_targets') this.resetRange();
@@ -1454,8 +2392,9 @@ export class HideoutEngine {
   };
 
   private onMouseMove = (e: MouseEvent) => {
-    if (this.inputBlocked) return;
-    const sens = 0.0021 * this.graphics.sensitivity * (this.isAiming ? 0.62 : 1.0);
+    if (this.inputBlocked || this.ragdollState !== 'standing') return;
+    const isKsvkScope = this.equippedWeapon === 'ksvk' && this.isAiming;
+    const sens = 0.0021 * this.graphics.sensitivity * (isKsvkScope ? 0.28 : this.isAiming ? 0.62 : 1.0);
     let rawDx = 0;
     let rawDy = 0;
     if (this.pointerLocked) {
@@ -1476,14 +2415,31 @@ export class HideoutEngine {
     const dYaw = -rawDx * sens;
     const dPitch = -rawDy * sens;
 
-    // Camera responds directly to mouse (accurate crosshair aiming), while hands & weapon
-    // lag behind on elastic rubber springs and swing smoothly back onto the crosshair!
+    // Camera responds directly to mouse (accurate crosshair look), while hands & weapon
+    // physically resist instantaneous rotation and swing back onto the crosshair target.
     this.yaw += dYaw;
     this.pitch = THREE.MathUtils.clamp(this.pitch + dPitch, -1.32, 1.32);
 
     const lagScale = this.isAiming ? 0.42 : 1.0;
-    this.freeAimYawVel += THREE.MathUtils.clamp(rawDx * 0.0115 * lagScale, -3.2, 3.2);
-    this.freeAimPitchVel += THREE.MathUtils.clamp(rawDy * 0.0095 * lagScale, -2.6, 2.6);
+    if (this.equippedWeapon) {
+      const h = WEAPON_HANDLING[this.equippedWeapon];
+      const inertiaShare = this.isAiming ? 0.24 : 0.56;
+      this.freeAimYaw = THREE.MathUtils.clamp(this.freeAimYaw - dYaw * inertiaShare, -0.44, 0.44);
+      this.freeAimPitch = THREE.MathUtils.clamp(this.freeAimPitch - dPitch * inertiaShare, -0.34, 0.34);
+      this.freeAimYawVel = THREE.MathUtils.clamp(
+        this.freeAimYawVel + rawDx * 0.0085 * lagScale * h.lagScale,
+        -h.maxAngVelHip,
+        h.maxAngVelHip,
+      );
+      this.freeAimPitchVel = THREE.MathUtils.clamp(
+        this.freeAimPitchVel + rawDy * 0.007 * lagScale * h.lagScale,
+        -h.maxAngVelHip,
+        h.maxAngVelHip,
+      );
+    } else {
+      this.freeAimYawVel += THREE.MathUtils.clamp(rawDx * 0.0115 * lagScale, -3.2, 3.2);
+      this.freeAimPitchVel += THREE.MathUtils.clamp(rawDy * 0.0095 * lagScale, -2.6, 2.6);
+    }
     this.handLagVelX += THREE.MathUtils.clamp(-rawDx * 0.0062 * lagScale, -1.75, 1.75);
     this.handLagVelY += THREE.MathUtils.clamp(rawDy * 0.0052 * lagScale, -1.45, 1.45);
     this.handRollVel += THREE.MathUtils.clamp(-rawDx * 0.0165 * lagScale, -3.1, 3.1);
@@ -1493,7 +2449,7 @@ export class HideoutEngine {
   };
 
   private onPointerDown = (e: PointerEvent) => {
-    if (this.inputBlocked) return;
+    if (this.inputBlocked || this.ragdollState !== 'standing') return;
     this.audio.unlock();
     this.pointerDownButton = e.button;
     this.pointerDownX = e.clientX;
@@ -1565,9 +2521,6 @@ export class HideoutEngine {
       this.composer.setPixelRatio(pr);
       this.composer.setSize(w, h);
     }
-    if (this.ssaoPass) {
-      this.ssaoPass.setSize(w, h);
-    }
     if (this.bloomPass) {
       this.bloomPass.resolution.set(w, h);
     }
@@ -1600,7 +2553,7 @@ export class HideoutEngine {
   }
 
   private tryFireShot(): void {
-    if (!this.equippedWeapon || this.reloading || this.fireCooldown > 0) return;
+    if (!this.equippedWeapon || this.reloading || this.fireCooldown > 0 || this.ragdollState !== 'standing') return;
     const spec = WEAPON_SPECS[this.equippedWeapon];
     if (this.ammoByWeapon[this.equippedWeapon] <= 0) {
       this.audio.playDryFire();
@@ -1615,29 +2568,88 @@ export class HideoutEngine {
     this.audio.playGunshot(spec.id);
 
     // Adrenaline/stress spike from recoil & emptying magazine
-    const shotStress = spec.id === 'toz34' ? 0.25 : spec.id === 'makarov' ? 0.11 : 0.07;
+    const shotStress = spec.id === 'ksvk' ? 0.42 : spec.id === 'toz34' ? 0.25 : spec.id === 'makarov' ? 0.11 : 0.07;
     const emptyBonus = this.ammoByWeapon[this.equippedWeapon] === 0 ? 0.18 : 0;
     this.stress = Math.min(1, this.stress + shotStress + emptyBonus);
 
-    // Recoil kick + bolt blowback + camera punch
-    this.recoilKickZ = Math.min(0.16, this.recoilKickZ + spec.recoilKickBack);
-    this.recoilRotX = Math.min(0.28, this.recoilRotX + spec.recoilPitch * 2.1);
-    this.boltKick = 1.0;
-    const adsFactor = this.isAiming ? 0.68 : 1.0;
-    this.camRecoilPitch += spec.recoilPitch * adsFactor;
-    this.camRecoilYaw += (Math.random() - 0.5) * 2 * spec.recoilYaw * adsFactor;
-
-    // Muzzle flash placement (matches rotated free-aim barrel tip precisely)
+    // Ensure world matrices reflect current barrel tilt BEFORE sampling muzzle & chamber
+    this.camera.updateMatrixWorld(true);
     const view = this.weaponViews[this.equippedWeapon];
+    view.muzzlePoint.getWorldPosition(_muzzleWorld);
+    view.muzzlePoint.getWorldQuaternion(_barrelQuat);
+    _barrelDir.set(0, 0, -1).applyQuaternion(_barrelQuat).normalize();
+
+    // Chamber/breech point along barrel axis so a barrel pressed into cover cannot shoot through it
+    _breechWorld.set(0, view.muzzlePoint.position.y, -0.04);
+    view.group.localToWorld(_breechWorld);
+    const barrelLen = _breechWorld.distanceTo(_muzzleWorld);
+
+    // Recoil kick + bolt blowback + shoulder/hand-dependent body pushback & twist
+    const bracedFactor = spec.requiresBrace && this.bipodDeployed ? 0.14 : 1.0;
+    const adsFactor = (this.isAiming ? 0.68 : 1.0) * (spec.requiresBrace && this.bipodDeployed ? 0.28 : 1.0);
+    const bodyProfile = BODY_RECOIL[spec.id];
+    const handSign = this.dominantHand === 'right' ? 1 : -1;
+    // Unbraced mid-air gets full Newton 3rd-law shove; crouched stance absorbs more
+    const stanceMult = !this.onGround ? 1.45 : this.crouching ? 0.78 : 1.0;
+    // Shouldered long guns transmit more linear push directly into the chest when ADS
+    const braceTwistMult = this.isAiming && bodyProfile.isShouldered ? 0.72 : 1.0;
+
+    this.recoilKickZ = Math.min(0.18, this.recoilKickZ + spec.recoilKickBack * (spec.requiresBrace && this.bipodDeployed ? 0.45 : 1.0));
+    this.recoilRotX = Math.min(0.32, this.recoilRotX + spec.recoilPitch * 1.45 * adsFactor);
+    this.boltKick = 1.0;
+    this.camRecoilPitch += spec.recoilPitch * adsFactor;
+    // Shoulder lever arm twists torso & aim slightly toward the firing shoulder
+    this.camRecoilYaw +=
+      (-handSign * bodyProfile.shoulderTwist * braceTwistMult +
+        (Math.random() - 0.5) * 2 * spec.recoilYaw * adsFactor) *
+      bracedFactor;
+
+    // Push shooter's physical body opposite the real barrel direction (+ slight shoulder lateral drift)
+    const knockX = -_barrelDir.x;
+    const knockZ = -_barrelDir.z;
+    const knockLen = Math.hypot(knockX, knockZ);
+    const knockVec = new THREE.Vector3(knockX, 0, knockZ);
+    if (knockLen > 0.001) {
+      const nX = knockX / knockLen;
+      const nZ = knockZ / knockLen;
+      knockVec.set(nX, 0, nZ);
+      const pushDv = bodyProfile.bodyPushSpeed * stanceMult * bracedFactor;
+      const latSign = handSign * (bodyProfile.isShouldered ? 0.14 : 0.06);
+      // Horizontal right perpendicular to forward (-nX, -nZ) is (nZ, -nX)
+      this.playerVel.x += nX * pushDv - nZ * pushDv * latSign;
+      this.playerVel.z += nZ * pushDv + nX * pushDv * latSign;
+    }
+
+    // Physical head/chest jolt & roll toward firing shoulder
+    this.bodyKickBackVel += bodyProfile.camBackKick * 22 * stanceMult * bracedFactor;
+    this.bodyKickSideVel += handSign * bodyProfile.camBackKick * 5.2 * stanceMult * bracedFactor;
+    this.bodyKickRollVel += -handSign * bodyProfile.camRollKick * 12 * braceTwistMult * stanceMult * bracedFactor;
+
+    // Drive visible operator torso/shoulder/arm rig (same API usable by future NPC rigs)
+    this.trueBody.applyRecoil(
+      bodyProfile.torsoJolt * stanceMult * bracedFactor,
+      bodyProfile.isShouldered,
+      this.dominantHand,
+    );
+
+    // Muzzle flash placement (matches rotated free-aim barrel tip & direction precisely)
     const mLocal = view.muzzlePoint.position.clone().applyEuler(this.weaponRoot.rotation);
     this.muzzleFlash.position.copy(this.weaponRoot.position).add(mLocal);
-    this.muzzleFlash.rotation.z = Math.random() * Math.PI * 2;
-    const fScale = spec.id === 'toz34' ? 1.7 : spec.id === 'ak74m' ? 1.15 : 0.72;
+    this.muzzleFlash.rotation.copy(this.weaponRoot.rotation);
+    this.muzzleFlash.rotateZ(Math.random() * Math.PI * 2);
+    const fScale = spec.id === 'ksvk' ? 2.5 : spec.id === 'toz34' ? 1.7 : spec.id === 'ak74m' ? 1.15 : 0.72;
     this.muzzleFlash.scale.setScalar(fScale * (0.85 + Math.random() * 0.3));
     this.muzzleFlash.visible = true;
-    this.muzzleLight.intensity = spec.id === 'toz34' ? 18 : spec.id === 'ak74m' ? 12 : 7;
+    this.muzzleLight.intensity = spec.id === 'ksvk' ? 28 : spec.id === 'toz34' ? 18 : spec.id === 'ak74m' ? 12 : 7;
     this.muzzleLight.position.copy(this.muzzleFlash.position);
-    this.muzzleFlashTimer = 0.045;
+    this.muzzleFlashTimer = spec.id === 'ksvk' ? 0.075 : 0.045;
+    // Brief CMOS auto-exposure blowout & chest-camera shockwave shake on discharge
+    const flashPow = spec.id === 'ksvk' ? 1.0 : spec.id === 'toz34' ? 0.78 : spec.id === 'ak74m' ? 0.42 : 0.28;
+    this.muzzleExpFlash = Math.min(1.0, this.muzzleExpFlash + flashPow);
+    this.camShake = Math.min(1.0, this.camShake + (spec.id === 'ksvk' ? 0.95 : spec.id === 'toz34' ? 0.65 : spec.id === 'ak74m' ? 0.26 : 0.16));
+
+    // If a heavy anti-materiel weapon is fired WITHOUT bracing its bipod, knock the shooter straight into ragdoll!
+    const shouldKnockdown = Boolean(bodyProfile.unbracedKnockdown && !this.bipodDeployed);
 
     // Eject brass/red shell casing from ejection port
     const ejectWorld = new THREE.Vector3();
@@ -1673,12 +2685,18 @@ export class HideoutEngine {
       this.rangeShots += 1;
     }
 
-    // Ballistic raycast per pellet (stays aimed cleanly at the center crosshair!)
+    // True barrel ballistics: projectiles always leave along the physical barrel direction
     const spread = this.isAiming ? spec.spreadAds : spec.spreadHip;
-    const muzzleWorld = new THREE.Vector3();
-    view.muzzlePoint.getWorldPosition(muzzleWorld);
-    const barrelDir = new THREE.Vector3();
-    this.camera.getWorldDirection(barrelDir);
+    const muzzleWorld = _muzzleWorld.clone();
+    const barrelDir = _barrelDir.clone();
+
+    // Orthogonal basis around barrel axis for mechanical spread
+    _barrelRight.crossVectors(barrelDir, _up);
+    if (_barrelRight.lengthSq() < 0.0001) {
+      _barrelRight.set(1, 0, 0).applyQuaternion(_barrelQuat);
+    }
+    _barrelRight.normalize();
+    _barrelUp.crossVectors(_barrelRight, barrelDir).normalize();
 
     // Rich lingering cordite / gunpowder smoke cloud + post-shot barrel wisp trail!
     this.barrelSmokeTimer = spec.id === 'toz34' ? 1.95 : spec.id === 'ak74m' ? 1.25 : 0.95;
@@ -1705,19 +2723,41 @@ export class HideoutEngine {
       1.25,
     );
 
-    // Punchy elastic rubber recoil kick on the hands (oscillates back onto the crosshair!)
+    // Punchy elastic recoil kick on the hands (drives the actual barrel off target physically!)
     const recScale = spec.id === 'toz34' ? 1.95 : spec.id === 'ak74m' ? 1.15 : 0.85;
     const adsRec = this.isAiming ? 0.62 : 1.0;
     this.handLagVelZ += 0.68 * recScale * adsRec;
     this.handLagVelY += 0.24 * recScale * adsRec;
     this.handLagVelX += (Math.random() - 0.5) * 0.26 * recScale * adsRec;
-    this.freeAimPitchVel += 1.55 * recScale * adsRec;
+    this.freeAimPitchVel += 1.5 * recScale * adsRec;
     this.freeAimYawVel += (Math.random() - 0.5) * 1.15 * recScale * adsRec;
     this.handRollVel += (Math.random() - 0.5) * 2.2 * recScale * adsRec;
 
     const propMeshes = this.physics.props.map((p) => p.mesh);
-    const rangeTargets = this.built.shootableWalls;
+    const rangeTargets =
+      this.activeMap === 'factory' ? this.factory.shootableWalls : this.built.shootableWalls;
+
+    // Anti-wall-clipping check between receiver and muzzle
+    let shotOrigin = muzzleWorld;
+    if (barrelLen > 0.05) {
+      this.shotRaycaster.set(_breechWorld, barrelDir);
+      this.shotRaycaster.far = barrelLen;
+      const boreWall = this.shotRaycaster.intersectObjects(rangeTargets, false)[0];
+      const boreProp = this.shotRaycaster.intersectObjects(propMeshes, true)[0];
+      if (boreWall || boreProp) {
+        shotOrigin = _breechWorld.clone();
+      }
+    }
+
+    if (this.activeMap === 'factory') {
+      this.factoryAI.notifyGunshot(shotOrigin);
+    }
+
+    const baseDamage =
+      spec.id === 'ksvk' ? 160 : spec.id === 'ak74m' ? 38 : spec.id === 'toz34' ? 20 : 28;
     let anyRangeHit = false;
+    let anyEnemyHit = false;
+    let anyEnemyHead = false;
     let anyMetal = false;
     let anyGong = false;
     let anyPaper = false;
@@ -1726,21 +2766,63 @@ export class HideoutEngine {
     for (let p = 0; p < spec.pellets; p++) {
       const sx = (Math.random() - 0.5) * 2 * spread;
       const sy = (Math.random() - 0.5) * 2 * spread;
-      this.shotRaycaster.setFromCamera(new THREE.Vector2(sx, sy), this.camera);
+      _pelletDir
+        .copy(barrelDir)
+        .addScaledVector(_barrelRight, sx)
+        .addScaledVector(_barrelUp, sy)
+        .normalize();
+      this.shotRaycaster.set(shotOrigin, _pelletDir);
       this.shotRaycaster.far = 48;
 
       const wallHits = this.shotRaycaster.intersectObjects(rangeTargets, false);
       const propHits = this.shotRaycaster.intersectObjects(propMeshes, true);
+      const enemyHits =
+        this.activeMap === 'factory'
+          ? this.shotRaycaster.intersectObjects(this.factoryAI.hitMeshes, false)
+          : [];
 
       const bestWall = wallHits[0];
       const bestProp = propHits[0];
-      const hitPropCloser = Boolean(bestProp && (!bestWall || bestProp.distance < bestWall.distance));
+      const bestEnemy = enemyHits[0];
+      const bestWorldDist = Math.min(
+        bestWall ? bestWall.distance : Infinity,
+        bestProp ? bestProp.distance : Infinity,
+      );
+      const hitEnemyCloser = Boolean(bestEnemy && bestEnemy.distance < bestWorldDist);
+      const hitPropCloser = Boolean(
+        !hitEnemyCloser && bestProp && (!bestWall || bestProp.distance < bestWall.distance),
+      );
 
-      let endPoint = this.shotRaycaster.ray.origin
+      let endPoint = shotOrigin
         .clone()
-        .addScaledVector(this.shotRaycaster.ray.direction, 36);
+        .addScaledVector(_pelletDir, 36);
 
-      if (hitPropCloser && bestProp) {
+      if (hitEnemyCloser && bestEnemy) {
+        const res = this.factoryAI.tryHitEnemy(
+          bestEnemy.object,
+          bestEnemy.point,
+          this.shotRaycaster.ray.direction,
+          baseDamage,
+          spec.impulse,
+        );
+        if (res) {
+          endPoint.copy(res.point);
+          this.spawnSparks(
+            res.point,
+            res.hitCorpse ? 0x8d2b25 : res.zone === 'head' ? 0xe84d3d : 0xa62a22,
+            res.hitCorpse ? 4 : 6,
+          );
+          if (!res.hitCorpse) {
+            anyEnemyHit = true;
+            if (res.zone === 'head') anyEnemyHead = true;
+            if (res.killed) {
+              this.callbacks.onToast?.(
+                res.zone === 'head' ? `Fejlövés! · ${res.enemyName}` : `Kiiktatva: ${res.enemyName}`,
+              );
+            }
+          }
+        }
+      } else if (hitPropCloser && bestProp) {
         endPoint.copy(bestProp.point);
         let obj: THREE.Object3D | null = bestProp.object;
         let matched: DynamicProp | undefined;
@@ -1777,8 +2859,9 @@ export class HideoutEngine {
         endPoint.copy(bestWall.point);
         const meta = this.built.shootingRange.targetMetaByMesh.get(bestWall.object);
         const hitNormal = bestWall.face
-          ? bestWall.face.normal.clone().transformDirection(bestWall.object.matrixWorld)
+          ? bestWall.face.normal.clone().transformDirection(bestWall.object.matrixWorld).normalize()
           : this.shotRaycaster.ray.direction.clone().negate();
+        if (hitNormal.dot(this.shotRaycaster.ray.direction) > 0) hitNormal.negate();
         if (meta) {
           anyRangeHit = true;
           const res = this.built.shootingRange.registerHit(meta, bestWall.point, undefined, nowSec);
@@ -1803,19 +2886,19 @@ export class HideoutEngine {
           this.built.atmosphere.spawnGritBurst(bestWall.point, hitNormal, 16, 2.35, 3.1, 0.6, 1.75);
           if (bestWall.face) {
             const decal = new THREE.Mesh(this.decalGeo, this.decalMat);
-            decal.position.copy(bestWall.point).addScaledVector(hitNormal, 0.008);
+            decal.position.copy(bestWall.point).addScaledVector(hitNormal, 0.012);
             decal.lookAt(decal.position.clone().add(hitNormal));
             this.scene.add(decal);
             this.worldDecals.push(decal);
-            if (this.worldDecals.length > 60) {
+            if (this.worldDecals.length > 120) {
               this.scene.remove(this.worldDecals.shift()!);
             }
           }
         }
       }
 
-      // Fast golden tracer line
-      const tGeo = new THREE.BufferGeometry().setFromPoints([muzzleWorld, endPoint]);
+      // Fast golden tracer line from true shot origin
+      const tGeo = new THREE.BufferGeometry().setFromPoints([shotOrigin, endPoint]);
       const tMat = new THREE.LineBasicMaterial({
         color: 0xffdd88,
         transparent: true,
@@ -1830,11 +2913,18 @@ export class HideoutEngine {
       this.rangeHits += 1;
       this.callbacks.onHitMarker?.(anyMetal);
       this.syncRangeScoreboard();
+    } else if (anyEnemyHit) {
+      this.callbacks.onHitMarker?.(anyEnemyHead);
     }
     if (anyMetal) {
       this.audio.playSteelHit(anyGong);
     } else if (anyPaper) {
       this.audio.playPaperHit();
+    }
+
+    if (shouldKnockdown) {
+      this.callbacks.onToast?.('A 12,7 mm visszarúgása fellökött! (Z: villa letámasztása)');
+      this.triggerKnockdown('recoil', knockVec, stanceMult * 1.18, this.dominantHand);
     }
   }
 
@@ -1908,7 +2998,9 @@ export class HideoutEngine {
     if (this.equippedWeapon) {
       this.wallRaycaster.setFromCamera(new THREE.Vector2(0, 0), this.camera);
       this.wallRaycaster.far = 0.85;
-      const wHits = this.wallRaycaster.intersectObjects(this.built.shootableWalls, false);
+      const activeWalls =
+        this.activeMap === 'factory' ? this.factory.shootableWalls : this.built.shootableWalls;
+      const wHits = this.wallRaycaster.intersectObjects(activeWalls, false);
       if (wHits[0]) {
         targetWallTuck = THREE.MathUtils.clamp((0.85 - wHits[0].distance) / 0.5, 0, 1);
       }
@@ -1922,10 +3014,23 @@ export class HideoutEngine {
     );
 
     // Weapon viewmodel transform + multi-phase calm/stressed reload animation
+    this.weaponRoot.visible = this.ragdollState === 'standing' || this.ragdollState === 'recovering';
     if (this.equippedWeapon) {
       const wid = this.equippedWeapon;
       const spec = WEAPON_SPECS[wid];
       const view = this.weaponViews[wid];
+
+      this.canBraceCache = Boolean(spec.requiresBrace && this.checkBraceSupport());
+      // Smoothly deploy / fold KSVK articulated bipod legs
+      this.bipodAnim = THREE.MathUtils.damp(this.bipodAnim, this.bipodDeployed ? 1 : 0, 12, dt);
+      if (view.bipodLegs) {
+        const foldX = -Math.PI * 0.49;
+        const openX = 0.06;
+        view.bipodLegs[0].rotation.x = THREE.MathUtils.lerp(foldX, openX, this.bipodAnim);
+        view.bipodLegs[1].rotation.x = THREE.MathUtils.lerp(foldX, openX, this.bipodAnim);
+        view.bipodLegs[0].rotation.z = THREE.MathUtils.lerp(-0.04, -0.34, this.bipodAnim);
+        view.bipodLegs[1].rotation.z = THREE.MathUtils.lerp(0.04, 0.34, this.bipodAnim);
+      }
 
       this.adsBlend = THREE.MathUtils.damp(
         this.adsBlend,
@@ -1939,38 +3044,109 @@ export class HideoutEngine {
       this.swayX = THREE.MathUtils.damp(this.swayX, 0, 5.2, dt);
       this.swayY = THREE.MathUtils.damp(this.swayY, 0, 5.2, dt);
 
-      // Under-damped elastic "rubber" spring-damper pulling weapon & hands smoothly back to crosshair!
+      // Crosshair aim convergence: raycast from eye center to find what the player is looking at,
+      // then drive the barrel toward that point using weapon-specific spring-damper physics.
+      this.camera.updateMatrixWorld(true);
+      this.aimRaycaster.setFromCamera(new THREE.Vector2(0, 0), this.camera);
+      this.aimRaycaster.far = 45;
+      const activeAimWalls =
+        this.activeMap === 'factory' ? this.factory.shootableWalls : this.built.shootableWalls;
+      const aimWall = this.aimRaycaster.intersectObjects(activeAimWalls, false)[0];
+      const aimProp = this.aimRaycaster.intersectObjects(
+        this.physics.props.map((p) => p.mesh),
+        true,
+      )[0];
+      const hitDist =
+        aimWall && aimProp
+          ? Math.min(aimWall.distance, aimProp.distance)
+          : aimWall
+            ? aimWall.distance
+            : aimProp
+              ? aimProp.distance
+              : 24.0;
+      const convDist = THREE.MathUtils.clamp(hitDist, 1.25, 32.0);
+      _aimTargetWorld
+        .copy(this.aimRaycaster.ray.origin)
+        .addScaledVector(this.aimRaycaster.ray.direction, convDist);
+      _aimTargetLocal.copy(_aimTargetWorld);
+      this.camera.worldToLocal(_aimTargetLocal);
+
+      // Smoothly transition weapon anchor between right (+1) and left (-1) shoulder
+      const desiredHandSide = this.dominantHand === 'right' ? 1 : -1;
+      this.handSide = THREE.MathUtils.damp(this.handSide, desiredHandSide, 11, dt);
+      const hipX = spec.hipPos[0] * this.handSide;
+
+      // Hipfire converges the barrel onto the live crosshair target (clamped to realistic wrist limits);
+      // ADS holds a true 10 m zero so iron sights stay readable with real height-over-bore parallax!
+      const muzzleY = view.muzzlePoint.position.y;
+      const hipDx = _aimTargetLocal.x - hipX;
+      const hipDy = _aimTargetLocal.y - (spec.hipPos[1] + muzzleY);
+      const hipDz = Math.min(-0.25, _aimTargetLocal.z - spec.hipPos[2]);
+      const hipConvYaw = THREE.MathUtils.clamp(Math.atan2(-hipDx, -hipDz), -0.38, 0.38);
+      const hipConvPitch = THREE.MathUtils.clamp(
+        Math.atan2(hipDy, Math.hypot(hipDx, hipDz)),
+        -0.28,
+        0.28,
+      );
+
+      const zeroDist = 10.0;
+      const adsZeroPitch = Math.atan2(
+        -(spec.adsPos[1] + muzzleY),
+        Math.max(1.0, zeroDist + spec.adsPos[2]),
+      );
+      const targetConvYaw = THREE.MathUtils.lerp(hipConvYaw, 0, this.adsBlend);
+      const targetConvPitch = THREE.MathUtils.lerp(hipConvPitch, adsZeroPitch, this.adsBlend);
+      this.targetConvYaw = targetConvYaw;
+      this.targetConvPitch = targetConvPitch;
+
+      // Under-damped elastic spring-damper with weapon mass & capped angular velocity
+      const handling = WEAPON_HANDLING[wid];
       const strafeAxis =
         (this.keys.has('KeyD') || this.keys.has('ArrowRight') ? 1 : 0) -
         (this.keys.has('KeyA') || this.keys.has('ArrowLeft') ? 1 : 0);
       const adsScale = 1 - this.adsBlend * 0.68;
       const targetLagX = -strafeAxis * 0.022 * adsScale;
-      const targetLagY = THREE.MathUtils.clamp(-this.playerVel.y * 0.008, -0.04, 0.032) * adsScale;
+      const targetLagY = this.onGround
+        ? 0
+        : THREE.MathUtils.clamp(-this.playerVel.y * 0.008, -0.04, 0.032) * adsScale;
       const targetLagZ = 0;
       const targetHandRoll = -strafeAxis * 0.078 * adsScale;
 
-      // Sub-step spring integration (safe even at lower frame rates) for silky rubbery bounce & settle
       const kPos = this.isAiming ? 120 : 52;
       const dPos = this.isAiming ? 13.5 : 6.8;
-      const kRot = this.isAiming ? 135 : 58;
-      const dRot = this.isAiming ? 14.5 : 7.2;
+      const kRot = THREE.MathUtils.lerp(handling.stiffnessHip, handling.stiffnessAds, this.adsBlend);
+      const dRot = THREE.MathUtils.lerp(handling.dampingHip, handling.dampingAds, this.adsBlend);
+      const maxAngVel = THREE.MathUtils.lerp(
+        handling.maxAngVelHip,
+        handling.maxAngVelAds,
+        this.adsBlend,
+      );
       const kZ = this.isAiming ? 145 : 78;
       const dZ = this.isAiming ? 15.0 : 8.5;
-      const subDt = Math.min(dt, 0.033);
 
-      this.handLagVelX += ((targetLagX - this.handLagX) * kPos - this.handLagVelX * dPos) * subDt;
-      this.handLagVelY += ((targetLagY - this.handLagY) * kPos - this.handLagVelY * dPos) * subDt;
-      this.handLagVelZ += ((targetLagZ - this.handLagZ) * kZ - this.handLagVelZ * dZ) * subDt;
-      this.freeAimYawVel += ((0 - this.freeAimYaw) * kRot - this.freeAimYawVel * dRot) * subDt;
-      this.freeAimPitchVel += ((0 - this.freeAimPitch) * kRot - this.freeAimPitchVel * dRot) * subDt;
-      this.handRollVel += ((targetHandRoll - this.handRoll) * (kRot * 0.85) - this.handRollVel * (dRot * 0.9)) * subDt;
+      // Sub-step spring integration so stiff ADS & lower frame rates remain silky-smooth
+      const clampedDt = Math.min(dt, 0.05);
+      const steps = clampedDt > 0.018 ? 2 : 1;
+      const stepDt = clampedDt / steps;
+      for (let s = 0; s < steps; s++) {
+        this.handLagVelX += ((targetLagX - this.handLagX) * kPos - this.handLagVelX * dPos) * stepDt;
+        this.handLagVelY += ((targetLagY - this.handLagY) * kPos - this.handLagVelY * dPos) * stepDt;
+        this.handLagVelZ += ((targetLagZ - this.handLagZ) * kZ - this.handLagVelZ * dZ) * stepDt;
 
-      this.handLagX = THREE.MathUtils.clamp(this.handLagX + this.handLagVelX * subDt, -0.075, 0.075);
-      this.handLagY = THREE.MathUtils.clamp(this.handLagY + this.handLagVelY * subDt, -0.055, 0.055);
-      this.handLagZ = THREE.MathUtils.clamp(this.handLagZ + this.handLagVelZ * subDt, -0.045, 0.11);
-      this.freeAimYaw = THREE.MathUtils.clamp(this.freeAimYaw + this.freeAimYawVel * subDt, -0.145, 0.145);
-      this.freeAimPitch = THREE.MathUtils.clamp(this.freeAimPitch + this.freeAimPitchVel * subDt, -0.11, 0.11);
-      this.handRoll = THREE.MathUtils.clamp(this.handRoll + this.handRollVel * subDt, -0.22, 0.22);
+        this.freeAimYawVel += ((targetConvYaw - this.freeAimYaw) * kRot - this.freeAimYawVel * dRot) * stepDt;
+        this.freeAimPitchVel += ((targetConvPitch - this.freeAimPitch) * kRot - this.freeAimPitchVel * dRot) * stepDt;
+        this.freeAimYawVel = THREE.MathUtils.clamp(this.freeAimYawVel, -maxAngVel, maxAngVel);
+        this.freeAimPitchVel = THREE.MathUtils.clamp(this.freeAimPitchVel, -maxAngVel, maxAngVel);
+
+        this.handRollVel += ((targetHandRoll - this.handRoll) * (kRot * 0.85) - this.handRollVel * (dRot * 0.9)) * stepDt;
+
+        this.handLagX = THREE.MathUtils.clamp(this.handLagX + this.handLagVelX * stepDt, -0.075, 0.075);
+        this.handLagY = THREE.MathUtils.clamp(this.handLagY + this.handLagVelY * stepDt, -0.055, 0.055);
+        this.handLagZ = THREE.MathUtils.clamp(this.handLagZ + this.handLagVelZ * stepDt, -0.045, 0.11);
+        this.freeAimYaw = THREE.MathUtils.clamp(this.freeAimYaw + this.freeAimYawVel * stepDt, -0.44, 0.44);
+        this.freeAimPitch = THREE.MathUtils.clamp(this.freeAimPitch + this.freeAimPitchVel * stepDt, -0.34, 0.34);
+        this.handRoll = THREE.MathUtils.clamp(this.handRoll + this.handRollVel * stepDt, -0.22, 0.22);
+      }
 
       let reloadPosX = 0;
       let reloadPosY = 0;
@@ -2250,8 +3426,8 @@ export class HideoutEngine {
 
       this.reloadDipForBody = THREE.MathUtils.damp(this.reloadDipForBody, dipBody, 12, dt);
 
-      // Base hip/ADS placement + organic breathing + stress tremor + sprint & close-wall tuck
-      const tPosX = THREE.MathUtils.lerp(spec.hipPos[0], spec.adsPos[0], this.adsBlend);
+      // Base hip/ADS placement (mirrored across chest when swapped to left shoulder)
+      const tPosX = THREE.MathUtils.lerp(hipX, spec.adsPos[0], this.adsBlend);
       const tPosY = THREE.MathUtils.lerp(spec.hipPos[1], spec.adsPos[1], this.adsBlend);
       const tPosZ = THREE.MathUtils.lerp(spec.hipPos[2], spec.adsPos[2], this.adsBlend);
 
@@ -2265,36 +3441,50 @@ export class HideoutEngine {
       const tremor =
         this.stress > 0.35 ? Math.sin(this.breathPhase * 11.7) * 0.0018 * (this.stress - 0.35) : 0;
 
-      // Sprint weapon tuck across chest
-      const spX = -0.1 * this.sprintTuck;
+      // Sprint weapon tuck across chest (mirrors cleanly with dominant shoulder)
+      const spX = -0.1 * this.sprintTuck * this.handSide;
       const spY = -0.055 * this.sprintTuck;
       const spZ = 0.03 * this.sprintTuck;
-      const spRotY = 0.58 * this.sprintTuck;
+      const spRotY = 0.58 * this.sprintTuck * this.handSide;
       const spRotX = -0.22 * this.sprintTuck;
-      const spRotZ = -0.18 * this.sprintTuck;
+      const spRotZ = -0.18 * this.sprintTuck * this.handSide;
 
       // Close-wall barrel tuck (pulls back & tilts muzzle up/inward so concrete never clips!)
-      const wtX = -0.04 * this.wallTuck;
+      const wtX = -0.04 * this.wallTuck * this.handSide;
       const wtY = -0.04 * this.wallTuck;
       const wtZ = 0.16 * this.wallTuck;
       const wtRotX = 0.68 * this.wallTuck;
-      const wtRotZ = 0.25 * this.wallTuck;
+      const wtRotZ = 0.25 * this.wallTuck * this.handSide;
 
       const adsFreeScale = 1 - this.adsBlend * 0.72;
+      const breathRotX = Math.sin(this.breathPhase) * (0.0028 + this.stress * 0.0085) * (1 - this.adsBlend * 0.55);
+      const breathRotY = Math.cos(this.breathPhase * 0.5) * (0.002 + this.stress * 0.0062) * (1 - this.adsBlend * 0.55);
+      const yawLag = this.freeAimYaw - this.targetConvYaw;
+
+      // Parkour weapon tuck (lowers rifle cleanly out of frame during vault, mantle, slide, roll & wall-run)
+      const wantParkourTuck = this.parkourAction !== 'none' ? 1 : 0;
+      this.parkourTuckBlend = THREE.MathUtils.damp(this.parkourTuckBlend, wantParkourTuck, 12, dt);
+      const pkX = -0.08 * this.parkourTuckBlend * this.handSide;
+      const pkY = -0.14 * this.parkourTuckBlend;
+      const pkZ = 0.08 * this.parkourTuckBlend;
+      const pkRotX = -0.45 * this.parkourTuckBlend;
+      const pkRotZ = -0.32 * this.parkourTuckBlend * this.handSide;
+
       this.weaponRoot.position.set(
-        tPosX + bobX * 1.4 + breathX * 1.3 + tremor + this.handLagX * adsFreeScale + reloadPosX + spX + wtX,
-        tPosY + bobY * 1.45 + breathY * 1.3 + this.handLagY * adsFreeScale + reloadPosY + spY + wtY,
-        tPosZ + this.recoilKickZ + this.handLagZ + reloadPosZ + spZ + wtZ,
+        tPosX + bobX * 1.4 + breathX * 1.3 + tremor + this.handLagX * adsFreeScale + reloadPosX + spX + wtX + pkX,
+        tPosY + bobY * 1.45 + breathY * 1.3 + this.handLagY * adsFreeScale + reloadPosY + spY + wtY + pkY,
+        tPosZ + this.recoilKickZ + this.handLagZ + reloadPosZ + spZ + wtZ + pkZ,
       );
       this.weaponRoot.rotation.set(
-        this.recoilRotX + this.freeAimPitch * (1 - this.adsBlend * 0.58) + this.handLagY * 1.15 * adsFreeScale + reloadRotX + spRotX + wtRotX,
-        this.freeAimYaw * (1 - this.adsBlend * 0.58) + this.handLagX * 0.95 * adsFreeScale + reloadRotY + spRotY,
-        reloadRotZ + this.handRoll * adsFreeScale - this.freeAimYaw * 0.35 * adsFreeScale + spRotZ + wtRotZ,
+        this.recoilRotX + this.freeAimPitch + this.handLagY * 0.65 * adsFreeScale + breathRotX + reloadRotX + spRotX + wtRotX + pkRotX,
+        this.freeAimYaw + this.handLagX * 0.55 * adsFreeScale + breathRotY + reloadRotY + spRotY,
+        reloadRotZ + this.handRoll * adsFreeScale - yawLag * 0.42 * adsFreeScale + spRotZ + wtRotZ + pkRotZ,
       );
 
-      // Flashlight subtly lags on the same elastic rubber follow and settles cleanly back onto center
-      const fLagX = this.freeAimYaw * 0.42;
-      const fLagY = this.freeAimPitch * 0.42;
+      // Flashlight follows weapon side & physical arm orientation
+      this.flashlight.position.x = 0.18 * this.handSide;
+      const fLagX = THREE.MathUtils.clamp(this.freeAimYaw * 0.45, -0.22, 0.22);
+      const fLagY = THREE.MathUtils.clamp(this.freeAimPitch * 0.45, -0.18, 0.18);
       this.flashlightTarget.position.set(-Math.sin(fLagX) * 5, -0.04 + Math.sin(fLagY) * 5, -5);
       this.built.atmosphere.flashlightCone.rotation.set(fLagY * 0.85, fLagX * 0.85, 0);
 
@@ -2324,9 +3514,15 @@ export class HideoutEngine {
 
       if (view.slideOrBolt) {
         const kick = Math.max(this.boltKick, boltOverride);
-        view.slideOrBolt.position.z = kick * (spec.id === 'ak74m' ? 0.068 : 0.036);
+        view.slideOrBolt.position.z =
+          kick * (spec.id === 'ksvk' ? 0.088 : spec.id === 'ak74m' ? 0.068 : 0.036);
+      }
+      // Hide 3D scope viewmodel when fully zoomed into the optical Mil-Dot reticle
+      if (spec.id === 'ksvk') {
+        view.group.visible = this.adsBlend < 0.65 && this.ragdollState === 'standing';
       }
     } else {
+      this.canBraceCache = false;
       this.reloadDipForBody = THREE.MathUtils.damp(this.reloadDipForBody, 0, 12, dt);
       this.flashlightTarget.position.set(0, -0.04, -5);
       this.built.atmosphere.flashlightCone.rotation.set(0, 0, 0);
@@ -2377,8 +3573,8 @@ export class HideoutEngine {
       sh.mesh.rotation.x += sh.rotVel.x * dt;
       sh.mesh.rotation.y += sh.rotVel.y * dt;
       sh.mesh.rotation.z += sh.rotVel.z * dt;
-      if (sh.mesh.position.y < 0.014) {
-        sh.mesh.position.y = 0.014;
+      if (sh.mesh.position.y < this.currentSupportY + 0.014) {
+        sh.mesh.position.y = this.currentSupportY + 0.014;
         sh.vel.y = Math.abs(sh.vel.y) * 0.36;
         sh.vel.x *= 0.6;
         sh.vel.z *= 0.6;
@@ -2428,9 +3624,195 @@ export class HideoutEngine {
   }
 
   private updatePlayer(dt: number): void {
-    const targetEye = this.crouching ? 1.1 : 1.68;
-    const isSprinting = (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight')) && !this.crouching;
-    const moveSpeed = this.crouching ? 2.4 : isSprinting ? 5.6 : 3.7;
+    if (this.slipCooldown > 0) this.slipCooldown = Math.max(0, this.slipCooldown - dt);
+
+    // Handle active skeleton ragdoll fall / settled / recovery lifecycle
+    if (this.ragdollState === 'falling' || this.ragdollState === 'down') {
+      this.fallTimer += dt;
+      this.ragdoll.update(dt, (x, z, y) => this.physics.getSupportHeight(x, z, y + 0.35, 0.25, 0.2));
+      const speed = this.ragdoll.getHeadSpeed();
+      const p = this.ragdoll.bones.pelvis.body.position;
+      const pelvisFloorY = this.physics.getSupportHeight(p.x, p.z, p.y + 0.4, 0.25, 0.2);
+      if (!this.fallImpactPlayed && this.fallTimer > 0.24 && p.y - pelvisFloorY < 0.36) {
+        this.fallImpactPlayed = true;
+        this.audio.playBodyFall(Math.min(1.2, 0.6 + speed * 0.14));
+        this.built.atmosphere.spawnDustBurst(
+          new THREE.Vector3(p.x, pelvisFloorY + 0.08, p.z),
+          new THREE.Vector3(0, 1, 0),
+          10,
+          0.3,
+          1.1,
+          0xc8bfa9,
+          0.38,
+          1.0,
+          2.2,
+          0.16,
+        );
+      }
+      if (this.ragdollState === 'falling' && this.fallTimer > 0.9 && speed < 0.45) {
+        this.ragdollState = 'down';
+      } else if (this.ragdollState === 'falling' && this.fallTimer > 1.8) {
+        this.ragdollState = 'down';
+      }
+      if (this.ragdollState === 'down' && this.fallTimer > 3.2) {
+        this.startRecovery();
+      }
+      return;
+    }
+
+    if (this.ragdollState === 'recovering') {
+      this.recoverTimer += dt;
+      const t = Math.min(1, this.recoverTimer / 0.65);
+      if (t >= 1) {
+        this.ragdollState = 'standing';
+      }
+      return;
+    }
+
+    if (this.parkourSlideCooldown > 0) this.parkourSlideCooldown = Math.max(0, this.parkourSlideCooldown - dt);
+    if (this.parkourLastFinishMsgTimer > 0) this.parkourLastFinishMsgTimer = Math.max(0, this.parkourLastFinishMsgTimer - dt);
+
+    // Update parkour timer & checkpoint progression
+    if (this.parkourRunActive) {
+      this.parkourElapsed += dt;
+    }
+    const cps = this.built.parkourCourse.checkpoints;
+    if (this.parkourCheckpoint < cps.length) {
+      const cp = cps[this.parkourCheckpoint];
+      const distCp = Math.hypot(this.playerPos.x - cp.pos.x, this.playerPos.z - cp.pos.z);
+      if (distCp < cp.radius && Math.abs(this.playerPos.y - 1.2 - cp.pos.y) < 1.65) {
+        if (!this.parkourRunActive && this.parkourCheckpoint === 0) {
+          this.parkourRunActive = true;
+          this.parkourElapsed = 0;
+        }
+        this.parkourCheckpoint += 1;
+        if (this.parkourCheckpoint >= cps.length) {
+          // Course Finished!
+          this.parkourRunActive = false;
+          const finishedTime = this.parkourElapsed;
+          const isBest = this.parkourBestSec === null || finishedTime < this.parkourBestSec;
+          if (isBest) {
+            this.parkourBestSec = finishedTime;
+            try {
+              localStorage.setItem('pince94_parkour_best', String(finishedTime.toFixed(2)));
+            } catch {
+              // ignore storage failures
+            }
+          }
+          this.parkourHint = `Kész! ${finishedTime.toFixed(2)} mp${isBest ? ' (ÚJ REKORD!)' : ''}`;
+          this.parkourLastFinishMsgTimer = 4.0;
+          this.audio.playCourseFinish();
+          this.callbacks.onToast?.(
+            `Parkour cél: ${finishedTime.toFixed(2)} mp${isBest ? ' — új egyéni rekord!' : ''}`,
+          );
+          this.built.parkourCourse.setActiveCheckpoint(cps.length, false);
+        } else {
+          this.parkourHint = cps[this.parkourCheckpoint].hint;
+          this.audio.playCheckpoint();
+          this.built.parkourCourse.setActiveCheckpoint(this.parkourCheckpoint, true);
+        }
+      } else if (!this.parkourRunActive && this.built.parkourCourse.isInsideCourse(this.playerPos) && this.parkourLastFinishMsgTimer <= 0) {
+        this.parkourHint = cp.hint;
+      }
+    }
+
+    // Active scripted parkour transitions: Vault / Mantle / Landing Roll
+    if (this.parkourAction === 'vault' || this.parkourAction === 'mantle') {
+      this.parkourTimer += dt;
+      const u = Math.min(1, this.parkourTimer / this.parkourDur);
+      const ease = u < 0.5 ? 2 * u * u : 1 - Math.pow(-2 * u + 2, 2) / 2;
+      const inv = 1 - ease;
+      // Smooth quadratic Bézier arc from launch -> top edge -> landing platform/floor
+      this.playerPos.set(
+        inv * inv * this.parkourStartPos.x + 2 * inv * ease * this.parkourMidPos.x + ease * ease * this.parkourEndPos.x,
+        inv * inv * this.parkourStartPos.y + 2 * inv * ease * this.parkourMidPos.y + ease * ease * this.parkourEndPos.y,
+        inv * inv * this.parkourStartPos.z + 2 * inv * ease * this.parkourMidPos.z + ease * ease * this.parkourEndPos.z,
+      );
+      const fwd = this.parkourEndPos.clone().sub(this.parkourStartPos);
+      fwd.y = 0;
+      if (fwd.lengthSq() > 0.001) {
+        fwd.normalize();
+        this.playerVel.set(fwd.x * (this.parkourAction === 'vault' ? 4.4 : 2.6), 0, fwd.z * (this.parkourAction === 'vault' ? 4.4 : 2.6));
+      }
+      if (u >= 1) {
+        this.currentSupportY = this.physics.getSupportHeight(this.playerPos.x, this.playerPos.z, this.playerPos.y - 1.68, 0.38, 0.5);
+        this.parkourAction = 'none';
+        this.onGround = true;
+        this.peakFallY = this.currentSupportY;
+      }
+      this.parkourEyeOffset = THREE.MathUtils.damp(this.parkourEyeOffset, 1.68, 14, dt);
+      return;
+    }
+
+    if (this.parkourAction === 'roll') {
+      this.parkourTimer += dt;
+      const u = Math.min(1, this.parkourTimer / this.parkourDur);
+      _forward.set(-Math.sin(this.yaw), 0, -Math.cos(this.yaw));
+      const rollSpeed = THREE.MathUtils.lerp(4.6, 1.8, u);
+      this.playerVel.x = _forward.x * rollSpeed;
+      this.playerVel.z = _forward.z * rollSpeed;
+      this.playerPos.x += this.playerVel.x * dt;
+      this.playerPos.z += this.playerVel.z * dt;
+      this.currentSupportY = this.physics.getSupportHeight(this.playerPos.x, this.playerPos.z, this.playerPos.y - this.parkourEyeOffset, 0.38, 0.45);
+      this.parkourEyeOffset = THREE.MathUtils.damp(this.parkourEyeOffset, 0.78, 14, dt);
+      this.playerPos.y = this.currentSupportY + this.parkourEyeOffset;
+      this.physics.resolvePlayerPosition(this.playerPos, 0.38, this.parkourEyeOffset, this.playerVel);
+      if (u >= 1) {
+        this.parkourAction = 'none';
+        this.parkourEyeOffset = 1.15;
+        this.onGround = true;
+      }
+      return;
+    }
+
+    // Active momentum Sprint-Slide
+    if (this.parkourAction === 'slide') {
+      this.parkourTimer += dt;
+      const u = Math.min(1, this.parkourTimer / this.parkourDur);
+      const speedNow = THREE.MathUtils.lerp(this.parkourSlideSpeed, 2.2, u * u);
+      this.playerVel.x = this.parkourSlideDir.x * speedNow;
+      this.playerVel.z = this.parkourSlideDir.z * speedNow;
+      this.playerVel.y -= 14.5 * dt;
+      this.playerPos.x += this.playerVel.x * dt;
+      this.playerPos.z += this.playerVel.z * dt;
+      this.playerPos.y += this.playerVel.y * dt;
+
+      this.parkourEyeOffset = THREE.MathUtils.damp(this.parkourEyeOffset, 0.72, 16, dt);
+      const supportY = this.physics.getSupportHeight(
+        this.playerPos.x,
+        this.playerPos.z,
+        this.playerPos.y - this.parkourEyeOffset,
+        0.38,
+        0.42,
+      );
+      this.currentSupportY = supportY;
+      const floorEyeY = supportY + this.parkourEyeOffset;
+      if (this.playerPos.y <= floorEyeY) {
+        this.playerPos.y = floorEyeY;
+        this.playerVel.y = 0;
+        this.onGround = true;
+      }
+      this.physics.resolvePlayerPosition(this.playerPos, 0.38, this.parkourEyeOffset, this.playerVel);
+
+      if (u >= 1) {
+        this.parkourAction = 'none';
+        const ceilY = this.physics.ceilingClearanceAt(this.playerPos.x, this.playerPos.z, supportY, 0.38);
+        // Stay crouched seamlessly if exiting directly beneath the low slide beam
+        this.crouching = ceilY - supportY < 1.74;
+      }
+      return;
+    }
+
+    const prevEyeOffset = this.parkourEyeOffset;
+    const targetEye = this.getCurrentEyeHeight();
+    // Auto-uncrouch safety if standing up outside low duct is prevented while crouched
+    this.parkourEyeOffset = THREE.MathUtils.damp(this.parkourEyeOffset, targetEye, 13, dt);
+    if (Math.abs(this.parkourEyeOffset - targetEye) < 0.0005) {
+      this.parkourEyeOffset = targetEye;
+    }
+    const isSprinting =
+      !this.bipodDeployed && (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight')) && !this.crouching;
+    const moveSpeed = this.bipodDeployed ? 0.2 : this.crouching ? 2.4 : isSprinting ? 5.65 : 3.75;
 
     _forward.set(-Math.sin(this.yaw), 0, -Math.cos(this.yaw));
     _right.crossVectors(_forward, _up).normalize();
@@ -2443,32 +3825,104 @@ export class HideoutEngine {
       if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) _moveDir.sub(_right);
     }
 
-    if (_moveDir.lengthSq() > 0) _moveDir.normalize();
+    if (_moveDir.lengthSq() > 0) {
+      _moveDir.normalize();
+      if (this.bipodDeployed && (this.keys.has('ShiftLeft') || this.keys.has('KeyS'))) {
+        this.bipodDeployed = false;
+        this.audio.playBipodToggle(false);
+      }
+    }
 
-    // Realistic acceleration & damping inertia
-    const accel = this.onGround ? 14 : 4;
+    const accel = this.bipodDeployed ? 18 : this.onGround ? 14 : 4.5;
     this.playerVel.x = THREE.MathUtils.damp(this.playerVel.x, _moveDir.x * moveSpeed, accel, dt);
     this.playerVel.z = THREE.MathUtils.damp(this.playerVel.z, _moveDir.z * moveSpeed, accel, dt);
 
-    // Gravity
-    this.playerVel.y -= 14.5 * dt;
+    // Move horizontally first, then resolve grounded snap vs. airborne gravity cleanly
+    // so standing/walking never oscillates against downward gravity + asymptotic damp.
     this.playerPos.x += this.playerVel.x * dt;
     this.playerPos.z += this.playerVel.z * dt;
-    this.playerPos.y += this.playerVel.y * dt;
 
-    if (this.playerPos.y <= targetEye) {
-      if (!this.onGround && this.playerVel.y < -2.2) {
-        this.audio.playJumpLand(Math.abs(this.playerVel.y) * 0.25);
-        const landP = new THREE.Vector3(this.playerPos.x, 0.09, this.playerPos.z);
-        this.built.atmosphere.spawnDustBurst(landP, new THREE.Vector3(0, 1, 0), 9, 0.26, 1.05, 0xc9c0b0, 0.34, 1.0, 2.25, 0.14);
-        this.built.atmosphere.spawnGritBurst(landP, new THREE.Vector3(0, 1, 0), 22, 1.65, 2.4, 0.7, 1.8);
-      }
-      this.playerPos.y = THREE.MathUtils.damp(this.playerPos.y, targetEye, 14, dt);
-      this.playerVel.y = Math.max(0, this.playerVel.y);
-      this.onGround = true;
+    // Platform & floor height support query (enables walking on scaffolding, crates, beams & mats!)
+    const prevOnGround = this.onGround;
+    const prevFeetY = this.playerPos.y - prevEyeOffset;
+    const prevSupportY = this.currentSupportY;
+    if (!this.onGround) {
+      this.peakFallY = Math.max(this.peakFallY, prevFeetY);
     }
 
-    this.physics.resolvePlayerPosition(this.playerPos, 0.38, targetEye, this.playerVel);
+    const supportY = this.physics.getSupportHeight(
+      this.playerPos.x,
+      this.playerPos.z,
+      prevFeetY,
+      0.38,
+      prevOnGround ? 0.44 : 0.24,
+    );
+    this.currentSupportY = supportY;
+    const targetWorldEyeY = supportY + this.parkourEyeOffset;
+
+    if (prevOnGround && this.playerVel.y <= 0 && supportY >= prevFeetY - 0.16) {
+      const stepDelta = supportY - prevSupportY;
+      if (stepDelta > 0.03 && stepDelta <= 0.44) {
+        // Keep physical feet snapped while easing the camera up over steps/crates
+        this.parkourCamOffsetY = Math.max(-0.44, this.parkourCamOffsetY - stepDelta);
+      }
+      this.playerPos.y = targetWorldEyeY;
+      this.playerVel.y = 0;
+      this.onGround = true;
+      this.peakFallY = supportY;
+    } else {
+      this.onGround = false;
+      this.playerVel.y -= 14.5 * dt;
+      this.playerPos.y += this.playerVel.y * dt;
+
+      if (this.playerPos.y <= targetWorldEyeY) {
+        const dropHeight = this.peakFallY - supportY;
+        if (!prevOnGround && dropHeight > 2.0 && !this.bipodDeployed) {
+          this.playerPos.y = targetWorldEyeY;
+          this.playerVel.y = 0;
+          this.onGround = true;
+          this.peakFallY = supportY;
+          this.triggerLandingRoll(dropHeight);
+          return;
+        }
+        if (!prevOnGround && this.playerVel.y < -2.2) {
+          this.audio.playJumpLand(Math.abs(this.playerVel.y) * 0.25);
+          const landP = new THREE.Vector3(this.playerPos.x, supportY + 0.09, this.playerPos.z);
+          this.built.atmosphere.spawnDustBurst(landP, new THREE.Vector3(0, 1, 0), 9, 0.26, 1.05, 0xc9c0b0, 0.34, 1.0, 2.25, 0.14);
+          this.built.atmosphere.spawnGritBurst(landP, new THREE.Vector3(0, 1, 0), 22, 1.65, 2.4, 0.7, 1.8);
+        }
+        this.playerPos.y = targetWorldEyeY;
+        this.playerVel.y = 0;
+        this.onGround = true;
+        this.peakFallY = supportY;
+      }
+    }
+
+    // Clamp head against low overhead ducts/ceiling
+    const ceilY = this.physics.ceilingClearanceAt(this.playerPos.x, this.playerPos.z, supportY, 0.38);
+    if (this.playerPos.y > ceilY - 0.08 && !this.onGround) {
+      this.playerPos.y = ceilY - 0.08;
+      this.playerVel.y = Math.min(0, this.playerVel.y);
+    }
+
+    this.physics.resolvePlayerPosition(this.playerPos, 0.38, this.parkourEyeOffset, this.playerVel);
+
+    // Sprint slip-and-fall hazard: stepping onto a dynamic physics object while sprinting kicks your feet out!
+    if (this.onGround && isSprinting && this.slipCooldown <= 0) {
+      const slip = this.physics.checkFootSlip(
+        this.playerPos,
+        this.playerVel,
+        this.parkourEyeOffset,
+        true,
+        this.heldProp?.id ?? null,
+      );
+      if (slip) {
+        this.audio.playSlip();
+        this.callbacks.onToast?.(`Megcsúsztál ezen: ${slip.prop.label}!`);
+        this.triggerKnockdown('slip', slip.slipDir, 1.05, undefined, slip.side);
+        return;
+      }
+    }
 
     // Head bob & synced footsteps (+ real boot-level kicked-up dust puffs & glittering grit motes!)
     const hSpeed = Math.hypot(this.playerVel.x, this.playerVel.z);
@@ -2481,7 +3935,7 @@ export class HideoutEngine {
         this.footSide *= -1;
         const stepPos = new THREE.Vector3(
           this.playerPos.x + Math.cos(this.yaw) * this.footSide * 0.16,
-          0.08,
+          supportY + 0.08,
           this.playerPos.z - Math.sin(this.yaw) * this.footSide * 0.16,
         );
         const kickStrength = isSprinting ? 1.0 : this.crouching ? 0.35 : 0.65;
@@ -2515,15 +3969,51 @@ export class HideoutEngine {
   }
 
   private updateCameraTransform(dt: number): void {
+    // When ragdolling, ride the physical head bone directly so falls feel visceral & grounded
+    if (this.ragdollState === 'falling' || this.ragdollState === 'down') {
+      const hp = this.ragdoll.bones.head.body.position;
+      const headFloorY = this.physics.getSupportHeight(hp.x, hp.z, hp.y + 0.35, 0.2, 0.2);
+      this.ragdoll.getHeadCameraPose(this.ragdollHeadPos, this.ragdollHeadQuat, headFloorY);
+      this.camera.position.lerp(this.ragdollHeadPos, Math.min(1, dt * 18 + 0.18));
+      this.camera.quaternion.slerp(this.ragdollHeadQuat, Math.min(1, dt * 16 + 0.16));
+      if (Math.abs(this.camera.fov - this.graphics.fov) > 0.2 && dt > 0) {
+        this.camera.fov = THREE.MathUtils.damp(this.camera.fov, this.graphics.fov + 8, 8, dt);
+        this.camera.updateProjectionMatrix();
+      }
+      return;
+    }
+
+    if (this.ragdollState === 'recovering') {
+      const s = smoothRange(0, 0.65, this.recoverTimer);
+      this.camera.position.lerpVectors(this.recoverStartPos, this.recoverTargetPos, s);
+      this.camera.quaternion.slerpQuaternions(this.recoverStartQuat, this.recoverTargetQuat, s);
+      return;
+    }
+
     const hSpeed = Math.hypot(this.playerVel.x, this.playerVel.z);
     const bobAmp = this.onGround ? Math.min(1, hSpeed / 4.2) * (this.crouching ? 0.02 : 0.042) : 0;
     const bobY = Math.sin(this.headBobPhase) * bobAmp;
     const bobX = Math.cos(this.headBobPhase * 0.5) * bobAmp * 0.5;
     const breathCamPitch = Math.sin(this.breathPhase) * (0.0018 + this.stress * 0.0042);
 
-    // Bodycam-style independent chest-camera roll + strafe bank + subtle breathing figure-8
-    const yawVel = dt > 0 ? (this.yaw - this.prevYaw) / dt : 0;
+    // Bodycam-style independent chest-camera roll + strafe bank + subtle handheld micro-tremor
+    const safeDt = Math.max(0.001, Math.min(dt, 0.05));
+    const rawYawVel = THREE.MathUtils.clamp((this.yaw - this.prevYaw) / safeDt, -5.0, 5.0);
+    const rawPitchVel = THREE.MathUtils.clamp((this.pitch - this.prevPitch) / safeDt, -4.0, 4.0);
     this.prevYaw = this.yaw;
+    this.prevPitch = this.pitch;
+    this.smoothYawVel = THREE.MathUtils.damp(this.smoothYawVel, rawYawVel, 12, safeDt);
+    this.smoothPitchVel = THREE.MathUtils.damp(this.smoothPitchVel, rawPitchVel, 12, safeDt);
+    this.microTremorPhase += safeDt * (1.2 + Math.min(1, hSpeed / 4.2) * 2.4 + this.stress * 2.8);
+    this.camShake = Math.max(0, this.camShake - safeDt * 5.8);
+    const opticsAmt = this.graphics.bodycamOptics ?? 0.85;
+    const adsDamp = this.isAiming ? (this.equippedWeapon === 'ksvk' ? 0.08 : 0.25) : 1.0;
+    const tremorAmp = (0.0014 + this.stress * 0.0038 + Math.min(1, hSpeed / 4.5) * 0.002) * opticsAmt * adsDamp;
+    const trP = Math.sin(this.microTremorPhase * 2.7) * 0.6 + Math.sin(this.microTremorPhase * 6.3) * 0.4;
+    const trY = Math.cos(this.microTremorPhase * 2.1) * 0.6 + Math.sin(this.microTremorPhase * 5.7) * 0.4;
+    const shakeP = this.camShake > 0.01 ? (Math.random() - 0.5) * 0.018 * this.camShake : 0;
+    const shakeY = this.camShake > 0.01 ? (Math.random() - 0.5) * 0.014 * this.camShake : 0;
+    const shakeR = this.camShake > 0.01 ? (Math.random() - 0.5) * 0.022 * this.camShake : 0;
     const strafeRoll =
       this.keys.has('KeyA') || this.keys.has('ArrowLeft')
         ? 0.028
@@ -2532,18 +4022,77 @@ export class HideoutEngine {
           : 0;
     const walkRoll = this.onGround ? Math.sin(this.headBobPhase * 0.5) * Math.min(1, hSpeed / 4.2) * 0.016 : 0;
     const breathRoll = Math.sin(this.breathPhase * 0.5) * (0.004 + this.stress * 0.008);
-    const targetRoll = THREE.MathUtils.clamp(yawVel * 0.0125 + strafeRoll + walkRoll + breathRoll, -0.064, 0.064);
-    this.camRoll = THREE.MathUtils.damp(this.camRoll, targetRoll, 7.5, Math.max(0.001, dt));
+    // Spring-damper physical chest/head jolt from shoulder recoil (sub-stepped for low-FPS stability)
+    const jSteps = safeDt > 0.018 ? 2 : 1;
+    const jDt = safeDt / jSteps;
+    for (let s = 0; s < jSteps; s++) {
+      this.bodyKickBackVel += ((0 - this.bodyKickBack) * 115 - this.bodyKickBackVel * 14) * jDt;
+      this.bodyKickSideVel += ((0 - this.bodyKickSide) * 105 - this.bodyKickSideVel * 13.5) * jDt;
+      this.bodyKickRollVel += ((0 - this.bodyKickRoll) * 95 - this.bodyKickRollVel * 12.5) * jDt;
+      this.bodyKickBack = THREE.MathUtils.clamp(this.bodyKickBack + this.bodyKickBackVel * jDt, -0.015, 0.09);
+      this.bodyKickSide = THREE.MathUtils.clamp(this.bodyKickSide + this.bodyKickSideVel * jDt, -0.04, 0.04);
+      this.bodyKickRoll = THREE.MathUtils.clamp(this.bodyKickRoll + this.bodyKickRollVel * jDt, -0.08, 0.08);
+    }
 
-    this.camera.position.set(this.playerPos.x + bobX, this.playerPos.y + bobY, this.playerPos.z);
-    this.camera.rotation.y = this.yaw;
-    this.camera.rotation.x = this.pitch + breathCamPitch;
-    this.camera.rotation.z = this.camRoll;
+    const targetRoll = THREE.MathUtils.clamp(this.smoothYawVel * 0.015 + strafeRoll + walkRoll + breathRoll, -0.072, 0.072);
+    this.camRoll = THREE.MathUtils.damp(this.camRoll, targetRoll, 7.5, safeDt);
 
-    // Slight dynamic sprint FOV widening + ADS zoom
+    const fwdX = -Math.sin(this.yaw);
+    const fwdZ = -Math.cos(this.yaw);
+    const rightX = Math.cos(this.yaw);
+    const rightZ = -Math.sin(this.yaw);
+
+    // Parkour tactical camera animations (vault hip-shift, mantle heave, slide bank, 360° landing roll)
+    let tgtPkRoll = 0;
+    let tgtPkPitch = 0;
+    let tgtPkY = 0;
+    if (this.parkourAction === 'vault') {
+      const u = Math.min(1, this.parkourTimer / Math.max(0.01, this.parkourDur));
+      const arc = Math.sin(u * Math.PI);
+      tgtPkRoll = -0.19 * arc;
+      tgtPkPitch = -0.14 * arc;
+      tgtPkY = 0.06 * arc;
+    } else if (this.parkourAction === 'mantle') {
+      const u = Math.min(1, this.parkourTimer / Math.max(0.01, this.parkourDur));
+      const arc = Math.sin(u * Math.PI);
+      tgtPkRoll = Math.sin(u * Math.PI * 2) * 0.09;
+      tgtPkPitch = -0.22 * arc;
+      tgtPkY = -0.11 * arc;
+    } else if (this.parkourAction === 'slide') {
+      const u = Math.min(1, this.parkourTimer / Math.max(0.01, this.parkourDur));
+      const env = Math.sin(Math.min(1, u * 1.15) * Math.PI * 0.85);
+      tgtPkRoll = 0.145 * env;
+      tgtPkPitch = 0.05 * env;
+    } else if (this.parkourAction === 'roll') {
+      const u = Math.min(1, this.parkourTimer / Math.max(0.01, this.parkourDur));
+      // Full crisp 360° forward tuck roll around pitch axis
+      const ease = u * u * (3 - 2 * u);
+      tgtPkPitch = -ease * Math.PI * 2;
+      tgtPkRoll = Math.sin(u * Math.PI) * 0.16;
+    }
+
+    const pkRate = this.parkourAction === 'roll' ? 28 : 13;
+    if (this.parkourAction === 'roll') {
+      this.parkourCamOffsetPitch = tgtPkPitch;
+    } else {
+      this.parkourCamOffsetPitch = THREE.MathUtils.damp(this.parkourCamOffsetPitch, tgtPkPitch, pkRate, Math.max(0.001, dt));
+    }
+    this.parkourCamOffsetRoll = THREE.MathUtils.damp(this.parkourCamOffsetRoll, tgtPkRoll, pkRate, Math.max(0.001, dt));
+    this.parkourCamOffsetY = THREE.MathUtils.damp(this.parkourCamOffsetY, tgtPkY, pkRate, Math.max(0.001, dt));
+
+    this.camera.position.set(
+      this.playerPos.x + bobX - fwdX * this.bodyKickBack + rightX * this.bodyKickSide,
+      this.playerPos.y + bobY + this.parkourCamOffsetY,
+      this.playerPos.z - fwdZ * this.bodyKickBack + rightZ * this.bodyKickSide,
+    );
+    this.camera.rotation.y = this.yaw + trY * tremorAmp + shakeY;
+    this.camera.rotation.x = this.pitch + breathCamPitch + this.parkourCamOffsetPitch + trP * tremorAmp + shakeP;
+    this.camera.rotation.z = this.camRoll + this.bodyKickRoll + this.parkourCamOffsetRoll + shakeR;
+
+    // Slight dynamic sprint FOV widening + ADS zoom (high magnification for KSVK optic)
     const sprintBoost = (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight')) && hSpeed > 3.8 && !this.isAiming ? 4.5 : 0;
-    const adsZoom = this.isAiming && this.equippedWeapon ? -11 : 0;
-    const targetFov = this.graphics.fov + sprintBoost + adsZoom;
+    const adsZoom = this.isAiming && this.equippedWeapon ? (this.equippedWeapon === 'ksvk' ? -46 : -11) : 0;
+    const targetFov = Math.max(24, this.graphics.fov + sprintBoost + adsZoom);
     if (Math.abs(this.camera.fov - targetFov) > 0.05 && dt > 0) {
       this.camera.fov = THREE.MathUtils.damp(this.camera.fov, targetFov, 10, dt);
       this.camera.updateProjectionMatrix();
@@ -2554,8 +4103,43 @@ export class HideoutEngine {
     const genLvl = this.levels.generator;
     const ventLvl = this.levels.ventilation;
 
-    // Ceiling lamps brightness + authentic flicker when generator is Lv 1
-    const genPower = genLvl === 1 ? 0.68 : genLvl === 2 ? 1.05 : 1.38;
+    // Advance real-world clock, accelerated 24h cycle, or manual scrubbing
+    const todMode = this.graphics.timeOfDayMode ?? 'realtime';
+    if (todMode === 'realtime') {
+      this.timeHour = getLocalRealHour();
+    } else if (todMode === 'cycle') {
+      const speed = this.graphics.timeCycleSpeed ?? 0.25;
+      this.timeHour = (this.timeHour + dt * speed) % 24;
+    } else if (typeof this.graphics.timeOfDayHour === 'number') {
+      this.timeHour = ((this.graphics.timeOfDayHour % 24) + 24) % 24;
+    }
+    const tod = evaluateTimeOfDay(this.timeHour, this.todState);
+
+    // Apply physical solar lighting, window glass color, and beam sweep across the concrete cellar
+    this.built.windowGlassMat.color.copy(tod.skyColor);
+    this.built.windowGlassMat.emissive.copy(tod.skyColor);
+    this.built.windowGlassMat.emissiveIntensity = tod.windowEmissiveIntensity;
+    for (let i = 0; i < this.built.daylightWindows.length; i++) {
+      const w = this.built.daylightWindows[i];
+      w.spot.color.copy(tod.spotColor);
+      w.spot.intensity = w.baseSpotIntensity * tod.spotIntensityScale;
+      w.target.position.set(tod.sunOffsetX, -2.75, tod.sunReachZ);
+      w.bounce.color.copy(tod.bounceColor);
+      w.bounce.intensity = w.baseBounceIntensity * tod.bounceIntensityScale;
+    }
+    this.built.parkourCourse.setDaylight(
+      tod.skyColor,
+      tod.windowEmissiveIntensity,
+      tod.spotColor,
+      tod.spotIntensityScale,
+    );
+
+    const fog = this.scene.fog as THREE.FogExp2;
+    fog.color.copy(tod.fogColor);
+    this.scene.environmentIntensity = tod.envIntensity;
+
+    // Ceiling lamps brightness + authentic flicker when generator is Lv 1 + subtle daylight contrast balance
+    const genPower = (genLvl === 1 ? 0.68 : genLvl === 2 ? 1.05 : 1.38) * tod.lampBoost;
     for (const lamp of this.built.lampLights) {
       let flicker = 1.0;
       if (genLvl === 1) {
@@ -2607,12 +4191,77 @@ export class HideoutEngine {
       generatorLevel: genLvl,
       lampIntensities: this.built.lampLights.map((l) => l.light.intensity),
       dustEnabled: this.graphics.dustEnabled,
+      daylightShaftColor: tod.shaftColor,
+      daylightShaftScale: tod.shaftOpacityScale,
+      daylightDustColor: tod.dustColor,
+      sunOffsetX: tod.sunOffsetX,
+      sunReachZ: tod.sunReachZ,
     });
 
     // Ambient bunker audio + shooting range animations
     const genDist = this.playerPos.distanceTo(this.built.stations.generator.focusPoint);
     this.audio.updateAmbience(dt, genLvl, ventLvl, genDist);
     this.built.shootingRange.update(dt, t, genLvl, this.levels.range ?? 1);
+    this.built.parkourCourse.update(dt, t, genLvl);
+    if (this.activeMap === 'factory') {
+      this.factory.setDaylight(
+        tod.skyColor,
+        tod.windowEmissiveIntensity,
+        tod.spotColor,
+        tod.spotIntensityScale,
+        tod.sunOffsetX,
+        tod.sunReachZ,
+      );
+      this.factory.update(t, dt);
+      if (this.damageFlash > 0) {
+        this.damageFlash = Math.max(0, this.damageFlash - dt * 2.4);
+      }
+      const daylightFactor = THREE.MathUtils.clamp((tod.sunElevationDeg + 6) / 42, 0, 1);
+      this.factoryAI.update(
+        dt,
+        this.playerPos,
+        this.playerHp > 0 && this.ragdollState !== 'recovering',
+        daylightFactor,
+        this.factory.shootableWalls,
+        (ev) => {
+          const dist = ev.shooterPos.distanceTo(this.playerPos);
+          if (dist < 38) {
+            this.audio.playGunshot('ak74m');
+          }
+          const tGeo = new THREE.BufferGeometry().setFromPoints([ev.origin, ev.endPoint]);
+          const tMat = new THREE.LineBasicMaterial({
+            color: 0xffaa55,
+            transparent: true,
+            opacity: 0.78,
+          });
+          const line = new THREE.Line(tGeo, tMat);
+          this.scene.add(line);
+          this.activeTracers.push({ line, life: 0.065, maxLife: 0.065 });
+          if (ev.hitPlayer) {
+            if (this.ragdollState === 'falling' || this.ragdollState === 'down') {
+              const incomingDir = ev.endPoint.clone().sub(ev.origin).normalize();
+              this.ragdoll.applyBulletImpulse('torso', ev.endPoint, incomingDir, 7.4);
+            }
+            this.playerHp = Math.max(0, this.playerHp - ev.damage);
+            this.damageFlash = 1.0;
+            this.camShake = Math.min(1.0, this.camShake + 0.55);
+            this.muzzleExpFlash = Math.min(1.0, this.muzzleExpFlash + 0.25);
+            this.stress = Math.min(1, this.stress + 0.24);
+            this.handLagVelZ += 0.35;
+            this.freeAimPitchVel += (Math.random() - 0.5) * 0.9;
+            this.handRollVel += (Math.random() - 0.5) * 1.4;
+            if (this.playerHp <= 0) {
+              this.respawnPlayerInFactory();
+            }
+          } else {
+            if (dist < 16) {
+              this.muzzleExpFlash = Math.min(1.0, this.muzzleExpFlash + (1 - dist / 16) * 0.22);
+            }
+            this.spawnSparks(ev.endPoint, 0xd8b878, 3);
+          }
+        },
+      );
+    }
   }
 
   private updateInteractRaycast(): void {
@@ -2641,8 +4290,10 @@ export class HideoutEngine {
     this.raycaster.setFromCamera(new THREE.Vector2(0, 0), this.camera);
     this.raycaster.far = 4.2;
 
-    // Check station proxies first
-    const stationHits = this.raycaster.intersectObjects(this.built.interactables, false);
+    // Check active map interactables first (Hideout stations OR Factory extraction gates)
+    const activeInteractables =
+      this.activeMap === 'factory' ? this.factory.interactables : this.built.interactables;
+    const stationHits = this.raycaster.intersectObjects(activeInteractables, false);
     const propMeshes = this.physics.props.map((p) => p.mesh);
     const propHits = this.raycaster.intersectObjects(propMeshes, true);
 
@@ -2666,7 +4317,15 @@ export class HideoutEngine {
         };
       }
     } else if (bestStation) {
-      if (bestStation.object.userData.interactKind === 'range_control') {
+      if (bestStation.object.userData.interactKind === 'extract') {
+        next = {
+          kind: 'extract',
+          id: `extract_${bestStation.object.userData.extractId as string}`,
+          extractId: bestStation.object.userData.extractId as string,
+          label: bestStation.object.userData.extractLabel as string,
+          sublabel: bestStation.object.userData.extractSublabel as string,
+        };
+      } else if (bestStation.object.userData.interactKind === 'range_control') {
         const action = bestStation.object.userData.action as 'cycle_dist' | 'reset_targets';
         next = {
           kind: 'range_control',
@@ -2733,24 +4392,32 @@ export class HideoutEngine {
       targetPos = _holdTarget;
     }
 
-    const eyeH = this.crouching ? 1.1 : 1.68;
-    const isSprinting = (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight')) && !this.crouching;
+    const eyeH = this.parkourEyeOffset;
+    const isSprinting =
+      !this.bipodDeployed && (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight')) && !this.crouching;
     this.physics.step(dt, this.playerPos, this.playerVel, eyeH, this.heldProp?.id ?? null, targetPos, this.camera.quaternion);
     this.updateWeaponsAndFx(dt);
-    this.trueBody.update(
-      dt,
-      this.playerPos,
-      eyeH,
-      this.yaw,
-      this.pitch,
-      this.playerVel,
-      this.headBobPhase,
-      this.crouching,
-      isSprinting,
-      this.stress,
-      this.breathPhase,
-      this.reloadDipForBody,
-    );
+    const parkourPhase = Math.min(1, this.parkourTimer / Math.max(0.01, this.parkourDur));
+    if (this.ragdollState === 'falling' || this.ragdollState === 'down') {
+      this.trueBody.syncFromRagdoll(this.ragdoll);
+    } else {
+      this.trueBody.update(
+        dt,
+        this.playerPos,
+        eyeH,
+        this.yaw,
+        this.pitch,
+        this.playerVel,
+        this.headBobPhase,
+        this.crouching,
+        isSprinting,
+        this.stress,
+        this.breathPhase,
+        this.reloadDipForBody,
+        this.parkourAction,
+        parkourPhase,
+      );
+    }
     this.updateEnvironment(elapsed, dt);
 
     this.raycastTimer += dt;
@@ -2778,8 +4445,17 @@ export class HideoutEngine {
       this.renderer.toneMappingExposure = this.graphics.exposure;
     }
 
+    this.muzzleExpFlash *= Math.exp(-dt * 14.5);
     if (this.clarityPass) {
       this.clarityPass.uniforms.uTime.value = elapsed;
+      this.clarityPass.uniforms.uFlash.value = (this.graphics.lensEffects ?? true) ? this.muzzleExpFlash : 0;
+      if (this.graphics.motionBlur ?? true) {
+        const mvX = THREE.MathUtils.clamp(-this.smoothYawVel * 0.0085, -0.028, 0.028);
+        const mvY = THREE.MathUtils.clamp(this.smoothPitchVel * 0.0085, -0.024, 0.024);
+        this.clarityPass.uniforms.uMotionVel.value.set(mvX, mvY);
+      } else {
+        this.clarityPass.uniforms.uMotionVel.value.set(0, 0);
+      }
     }
 
     if (!this.isSoftwareGl && this.composer) {
@@ -2811,13 +4487,36 @@ export class HideoutEngine {
         playerZone: this.getCurrentZoneName(),
         weapon: this.getWeaponHudState(),
         rangeStats: {
-          inRange: this.built.shootingRange.isInsideRange(this.playerPos),
+          inRange: this.activeMap === 'hideout' && this.built.shootingRange.isInsideRange(this.playerPos),
           hits: this.rangeHits,
           shots: this.rangeShots,
           score: this.rangeScore,
           targetDistance: this.built.shootingRange.getDistance(),
           lastHitLabel: this.lastHitLabel,
         },
+        ragdollState: this.ragdollState,
+        fallReason: this.fallReason,
+        dominantHand: this.dominantHand,
+        parkour: this.activeMap === 'hideout' ? this.getParkourHudState() : undefined,
+        timeOfDayLabel: this.todState.label,
+        timeOfDayClock: this.todState.formattedClock,
+        timeOfDayHour: this.todState.hour,
+        sunElevationDeg: Math.round(this.todState.sunElevationDeg),
+        activeMap: this.activeMap,
+        playerMapPos:
+          this.activeMap === 'factory'
+            ? {
+                x: this.playerPos.x,
+                y: this.playerPos.y,
+                z: this.playerPos.z,
+                yaw: this.yaw,
+              }
+            : undefined,
+        playerHp: this.activeMap === 'factory' ? this.playerHp : undefined,
+        enemyAlive: this.activeMap === 'factory' ? this.factoryAI.getAliveCount() : undefined,
+        enemyTotal: this.activeMap === 'factory' ? this.factoryAI.getTotalCount() : undefined,
+        enemyKills: this.activeMap === 'factory' ? this.factoryAI.kills : undefined,
+        damageFlash: this.activeMap === 'factory' ? this.damageFlash : 0,
       });
     }
 
@@ -2834,17 +4533,24 @@ export class HideoutEngine {
     window.clearTimeout(this.frameId);
     this.unbindEvents();
     this.audio.dispose();
-    this.physics.dispose();
+    this.hideoutRagdoll.dispose();
+    this.factoryRagdoll.dispose();
+    this.hideoutPhysics.dispose();
+    this.factoryPhysics.dispose();
     for (const id of WEAPON_ORDER) this.weaponViews[id].dispose();
     this.trueBody.dispose();
     this.sparkGeo.dispose();
     this.shellGeo.dispose();
     this.decalGeo.dispose();
     this.decalMat.dispose();
+    this.factoryAI.dispose();
+    this.factory.dispose();
     this.built.dispose();
     this.textures.dispose();
     this.ssaoPass?.dispose();
     this.adaptPass?.dispose();
+    this.smaaPass?.dispose();
+    this.fxaaPass?.dispose();
     this.composer?.dispose();
     this.renderer.dispose();
     if (this.renderer.domElement.parentNode === this.container) {
