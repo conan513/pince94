@@ -5,6 +5,11 @@ import {
   LampVolumetricSpec,
   WindowVolumetricSpec,
 } from './atmosphere';
+import {
+  buildExteriorCourtyard,
+  ExteriorCourtyardHandle,
+  ExteriorWindowWellSpec,
+} from './exteriorCourtyard';
 import { ITEM_DEFS } from './hideoutData';
 import { buildParkourCourse, ParkourCourseHandle } from './parkourCourse';
 import { BunkerPhysics, ColliderShapeSpec } from './physics';
@@ -42,6 +47,7 @@ export interface BuiltHideout {
   radioLed: THREE.MeshStandardMaterial;
   heaterGlow: THREE.MeshStandardMaterial;
   windowGlassMat: THREE.MeshStandardMaterial;
+  exterior: ExteriorCourtyardHandle;
   daylightWindows: {
     spot: THREE.SpotLight;
     baseSpotIntensity: number;
@@ -319,12 +325,15 @@ function buildShelfRack(
     g.add(plank);
     const rail = new THREE.Mesh(new THREE.BoxGeometry(width, 0.045, 0.025), steelMat);
     rail.position.set(0, y - 0.015, depth * 0.5 - 0.012);
+    rail.castShadow = true;
+    rail.receiveShadow = true;
     g.add(rail);
   }
   // Cross brace on back
   const brace = new THREE.Mesh(new THREE.BoxGeometry(width, 0.03, 0.02), steelMat);
   brace.position.set(0, height * 0.55, -depth * 0.5 + 0.015);
   brace.rotation.z = 0.38;
+  brace.castShadow = true;
   g.add(brace);
   return g;
 }
@@ -746,10 +755,39 @@ export function buildHideoutScene(tex: TextureLibrary, physics: BunkerPhysics): 
   root.add(ceiling);
 
   // Perimeter walls (world-space 1:1 UV density so every wall and lintel stays sharp and unstretched)
-  const northWall = new THREE.Mesh(applyWallBoxUVs(new THREE.BoxGeometry(W, H, 0.35), W, H, 0.35, H * 0.5, 3.8, H, 0), wallMat);
-  northWall.position.set(0, H * 0.5, -D * 0.5);
-  northWall.receiveShadow = true;
-  root.add(northWall);
+  // Segmented North wall leaving real cutouts for both cellar windows:
+  //   Win #1: x ∈ [-7.325, -5.075], y ∈ [2.21, 3.29]
+  //   Win #2: x ∈ [4.875, 7.125],   y ∈ [2.21, 3.29]
+  const northWallSegments: THREE.Object3D[] = [];
+  const addNorthSeg = (xMin: number, xMax: number, yMin: number, yMax: number) => {
+    const wS = xMax - xMin;
+    const hS = yMax - yMin;
+    const m = new THREE.Mesh(
+      applyWallBoxUVs(
+        new THREE.BoxGeometry(wS, hS, 0.35),
+        wS,
+        hS,
+        0.35,
+        (yMin + yMax) * 0.5,
+        3.8,
+        H,
+        xMin + 12,
+      ),
+      wallMat,
+    );
+    m.position.set((xMin + xMax) * 0.5, (yMin + yMax) * 0.5, -D * 0.5);
+    m.castShadow = true;
+    m.receiveShadow = true;
+    root.add(m);
+    northWallSegments.push(m);
+  };
+  addNorthSeg(-12, -7.325, 0, H);
+  addNorthSeg(-7.325, -5.075, 0, 2.21);
+  addNorthSeg(-7.325, -5.075, 3.29, H);
+  addNorthSeg(-5.075, 4.875, 0, H);
+  addNorthSeg(4.875, 7.125, 0, 2.21);
+  addNorthSeg(4.875, 7.125, 3.29, H);
+  addNorthSeg(7.125, 12, 0, H);
 
   // Segmented South wall leaving open doorway at x ∈ [2.5, 5.7], y ∈ [0, 2.9] into the Parkour Training Wing
   const southWallWest = new THREE.Mesh(applyWallBoxUVs(new THREE.BoxGeometry(14.5, H, 0.35), 14.5, H, 0.35, H * 0.5, 3.8, H, 1.2), wallMat);
@@ -767,10 +805,39 @@ export function buildHideoutScene(tex: TextureLibrary, physics: BunkerPhysics): 
   southWallLintel.receiveShadow = true;
   root.add(southWallLintel);
 
-  const westWall = new THREE.Mesh(applyWallBoxUVs(new THREE.BoxGeometry(0.35, H, D), 0.35, H, D, H * 0.5, 3.8, H, 2.3), wallMat);
-  westWall.position.set(-W * 0.5, H * 0.5, 0);
-  westWall.receiveShadow = true;
-  root.add(westWall);
+  // Segmented West wall leaving real cutouts for both cellar windows:
+  //   Win #3: z ∈ [-3.575, -1.425], y ∈ [2.23, 3.27]
+  //   Win #4: z ∈ [0.625, 2.575],   y ∈ [2.25, 3.25]
+  const westWallSegments: THREE.Object3D[] = [];
+  const addWestSeg = (zMin: number, zMax: number, yMin: number, yMax: number) => {
+    const dS = zMax - zMin;
+    const hS = yMax - yMin;
+    const m = new THREE.Mesh(
+      applyWallBoxUVs(
+        new THREE.BoxGeometry(0.35, hS, dS),
+        0.35,
+        hS,
+        dS,
+        (yMin + yMax) * 0.5,
+        3.8,
+        H,
+        2.3 + (zMin + 9),
+      ),
+      wallMat,
+    );
+    m.position.set(-W * 0.5, (yMin + yMax) * 0.5, (zMin + zMax) * 0.5);
+    m.castShadow = true;
+    m.receiveShadow = true;
+    root.add(m);
+    westWallSegments.push(m);
+  };
+  addWestSeg(-9, -3.575, 0, H);
+  addWestSeg(-3.575, -1.425, 0, 2.23);
+  addWestSeg(-3.575, -1.425, 3.27, H);
+  addWestSeg(-1.425, 0.625, 0, H);
+  addWestSeg(0.625, 2.575, 0, 2.25);
+  addWestSeg(0.625, 2.575, 3.25, H);
+  addWestSeg(2.575, 9, 0, H);
 
   // Segmented East wall leaving open doorway at z ∈ [-7.4, -3.8], y ∈ [0, 2.8] into the Shooting Range
   const eastWallSouth = new THREE.Mesh(applyWallBoxUVs(new THREE.BoxGeometry(0.35, H, 12.8), 0.35, H, 12.8, H * 0.5, 3.8, H, 5.2), wallMat);
@@ -790,11 +857,11 @@ export function buildHideoutScene(tex: TextureLibrary, physics: BunkerPhysics): 
 
   const shootableWalls: THREE.Object3D[] = [
     floor,
-    northWall,
+    ...northWallSegments,
     southWallWest,
     southWallEast,
     southWallLintel,
-    westWall,
+    ...westWallSegments,
     eastWallSouth,
     eastWallNorth,
     eastWallLintel,
@@ -903,16 +970,36 @@ export function buildHideoutScene(tex: TextureLibrary, physics: BunkerPhysics): 
   root.add(poster);
 
   // ================= 1B. DAYLIGHT CELLAR WINDOWS, SHAFTS, RADIATORS, CARDBOARD & GRAFFITI =================
+  // Lightly dusty translucent glass so the real 3D post-Soviet courtyard outside stays sharp & clear!
   const windowGlassMat = trackMat(
     new THREE.MeshStandardMaterial({
-      map: tex.daylightWindowMap,
-      emissiveMap: tex.daylightWindowMap,
-      emissive: 0xeaf4ff,
-      emissiveIntensity: 1.45,
-      roughness: 0.18,
+      color: 0xdce8f4,
+      emissive: 0xdbe8f5,
+      emissiveIntensity: 0.08,
+      roughness: 0.14,
+      metalness: 0.08,
+      transparent: true,
+      opacity: 0.15,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    }),
+  );
+  const windowRevealMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0x5c605c,
+      roughness: 0.9,
+      metalness: 0.04,
+    }),
+  );
+  const windowSillMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0x73766e,
+      roughness: 0.78,
+      metalness: 0.06,
     }),
   );
   const windowVolSpecs: WindowVolumetricSpec[] = [];
+  const exteriorWells: ExteriorWindowWellSpec[] = [];
   const daylightWindows: BuiltHideout['daylightWindows'] = [];
   const radiatorMat = trackMat(
     new THREE.MeshPhysicalMaterial({
@@ -945,37 +1032,80 @@ export function buildHideoutScene(tex: TextureLibrary, physics: BunkerPhysics): 
     castShadow = false,
   ) => {
     const wg = new THREE.Group();
-    // Recessed steel frame
-    const frameTop = new THREE.Mesh(new THREE.BoxGeometry(w + 0.16, 0.1, 0.22), darkIronMat);
-    frameTop.position.set(0, h * 0.5, 0.06);
-    const frameBot = frameTop.clone();
-    frameBot.position.y = -h * 0.5;
-    const frameL = new THREE.Mesh(new THREE.BoxGeometry(0.1, h + 0.1, 0.22), darkIronMat);
-    frameL.position.set(-w * 0.5, 0, 0.06);
-    const frameR = frameL.clone();
-    frameR.position.x = w * 0.5;
-    const mullion = new THREE.Mesh(new THREE.BoxGeometry(0.065, h, 0.16), darkIronMat);
-    mullion.position.set(0, 0, 0.06);
-    wg.add(frameTop, frameBot, frameL, frameR, mullion);
 
-    // Bright blown-out overcast daylight glass pane
-    const pane = new THREE.Mesh(new THREE.PlaneGeometry(w, h), windowGlassMat);
-    pane.position.set(0, 0, 0.02);
+    // Deep recessed concrete wall reveal (spans the 0.35m wall thickness + inner/outer lip)
+    const revealDepth = 0.42;
+    const revealZ = -0.19;
+    const jambL = new THREE.Mesh(new THREE.BoxGeometry(0.055, h + 0.08, revealDepth), windowRevealMat);
+    jambL.position.set(-w * 0.5 - 0.015, 0, revealZ);
+    jambL.castShadow = true;
+    jambL.receiveShadow = true;
+    const jambR = jambL.clone();
+    jambR.position.x = w * 0.5 + 0.015;
+    const lintel = new THREE.Mesh(new THREE.BoxGeometry(w + 0.14, 0.055, revealDepth), windowRevealMat);
+    lintel.position.set(0, h * 0.5 + 0.015, revealZ);
+    lintel.castShadow = true;
+    lintel.receiveShadow = true;
+    // Projecting concrete window sill inside + outside
+    const sill = new THREE.Mesh(new THREE.BoxGeometry(w + 0.24, 0.068, revealDepth + 0.18), windowSillMat);
+    sill.position.set(0, -h * 0.5 - 0.015, revealZ + 0.02);
+    sill.castShadow = true;
+    sill.receiveShadow = true;
+    wg.add(jambL, jambR, lintel, sill);
+
+    // Recessed steel angle-iron casement frame + center mullion + horizontal sash bar (all cast real shadows!)
+    const frameZ = -0.16;
+    const frameTop = new THREE.Mesh(new THREE.BoxGeometry(w + 0.02, 0.075, 0.09), darkIronMat);
+    frameTop.position.set(0, h * 0.5 - 0.01, frameZ);
+    frameTop.castShadow = true;
+    const frameBot = frameTop.clone();
+    frameBot.position.y = -h * 0.5 + 0.01;
+    const frameL = new THREE.Mesh(new THREE.BoxGeometry(0.075, h + 0.02, 0.09), darkIronMat);
+    frameL.position.set(-w * 0.5 + 0.01, 0, frameZ);
+    frameL.castShadow = true;
+    const frameR = frameL.clone();
+    frameR.position.x = w * 0.5 - 0.01;
+    const mullion = new THREE.Mesh(new THREE.BoxGeometry(0.058, h, 0.085), darkIronMat);
+    mullion.position.set(0, 0, frameZ);
+    mullion.castShadow = true;
+    const upperSash = new THREE.Mesh(new THREE.BoxGeometry(w, 0.036, 0.065), darkIronMat);
+    upperSash.position.set(0, h * 0.18, frameZ);
+    upperSash.castShadow = true;
+    wg.add(frameTop, frameBot, frameL, frameR, mullion, upperSash);
+
+    // Subtle dusty translucent glass pane showing the live 3D outdoor courtyard
+    const pane = new THREE.Mesh(new THREE.PlaneGeometry(w - 0.04, h - 0.04), windowGlassMat);
+    pane.position.set(0, 0, frameZ - 0.01);
+    pane.renderOrder = 2;
     wg.add(pane);
 
-    // Rusted vertical security bars + horizontal crossbar
+    // Rusted vertical security bars + horizontal crossbar mounted on the exterior side of the recess
+    // castShadow = true so bars physically carve crisp shadow shafts into the real volumetric rays!
+    const barZ = -0.29;
     const barCount = 7;
     for (let i = 1; i < barCount; i++) {
       const bx = -w * 0.5 + (i / barCount) * w;
-      const bar = new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.016, h + 0.04, 8), rustSteelMat);
-      bar.position.set(bx, 0, 0.12);
+      const bar = new THREE.Mesh(new THREE.CylinderGeometry(0.015, 0.015, h + 0.04, 8), rustSteelMat);
+      bar.position.set(bx, 0, barZ);
+      bar.castShadow = true;
       wg.add(bar);
     }
-    const crossBar = new THREE.Mesh(new THREE.BoxGeometry(w, 0.028, 0.024), rustSteelMat);
-    crossBar.position.set(0, 0.06, 0.125);
+    const crossBar = new THREE.Mesh(new THREE.BoxGeometry(w, 0.026, 0.022), rustSteelMat);
+    crossBar.position.set(0, 0.06, barZ + 0.005);
+    crossBar.castShadow = true;
     wg.add(crossBar);
 
-    // Record spec for real shader-based volumetric light shaft + god-rays in atmosphere.ts
+    // Record exterior light-well position at the wall outer face (-0.365 in local Z)
+    const outPos = new THREE.Vector3(0, 0, -0.365).applyAxisAngle(new THREE.Vector3(0, 1, 0), rotY);
+    exteriorWells.push({
+      x: x + outPos.x,
+      z: z + outPos.z,
+      rotY,
+      width: w,
+      sillY: y - h * 0.5,
+    });
+
+    // Record spec for sparkling dust motes in atmosphere.ts
     windowVolSpecs.push({
       position: new THREE.Vector3(x, y, z),
       rotY,
@@ -984,34 +1114,35 @@ export function buildHideoutScene(tex: TextureLibrary, physics: BunkerPhysics): 
       isHero: castShadow,
     });
 
-    // Focused directional daylight beam pouring through each window pane onto floor & props
-    const winSpot = new THREE.SpotLight(0xfffbf4, castShadow ? 145 : 68, 22, Math.PI / 3.8, 0.48, 1.75);
-    winSpot.position.set(0, 0.04, 0.56);
+    // Physically positioned OUTSIDE the wall opening & bars so the actual window bars, mullion,
+    // wall cutout, Stash shelf posts, planks, crates & ceiling beams cast REAL shadows in the volumetric rays!
+    const baseSpotI = castShadow ? 88 : 54;
+    const winSpot = new THREE.SpotLight(0xfffbf4, baseSpotI, 24, Math.PI / 2.65, 0.16, 1.85);
+    winSpot.position.set(0, 0.58, -1.05);
     const winTarget = new THREE.Object3D();
     winTarget.position.set(0, -2.75, 5.4);
     wg.add(winTarget);
     winSpot.target = winTarget;
-    if (castShadow) {
-      winSpot.castShadow = true;
-      winSpot.shadow.mapSize.set(1024, 1024);
-      winSpot.shadow.camera.near = 0.4;
-      winSpot.shadow.camera.far = 22;
-      winSpot.shadow.radius = 2.4;
-      winSpot.shadow.bias = -0.0007;
-      winSpot.shadow.normalBias = 0.028;
-    }
+    winSpot.castShadow = true;
+    const shadowSize = castShadow ? 1024 : 512;
+    winSpot.shadow.mapSize.set(shadowSize, shadowSize);
+    winSpot.shadow.camera.near = 0.38;
+    winSpot.shadow.camera.far = 24;
+    winSpot.shadow.radius = 2.0;
+    winSpot.shadow.bias = -0.00055;
+    winSpot.shadow.normalBias = 0.022;
     wg.add(winSpot);
 
     // Local skylight bounce positioned deeper & lower inside the room so it never blows out the window wall or ceiling beams
-    const winBounce = new THREE.PointLight(0xdce8f2, 3.8, 7.2, 2.2);
+    const winBounce = new THREE.PointLight(0xdce8f2, 2.2, 7.2, 2.0);
     winBounce.position.set(0, -0.45, 1.45);
     wg.add(winBounce);
 
     daylightWindows.push({
       spot: winSpot,
-      baseSpotIntensity: castShadow ? 145 : 68,
+      baseSpotIntensity: baseSpotI,
       bounce: winBounce,
-      baseBounceIntensity: 3.8,
+      baseBounceIntensity: 2.2,
       target: winTarget,
     });
 
@@ -1051,6 +1182,10 @@ export function buildHideoutScene(tex: TextureLibrary, physics: BunkerPhysics): 
   buildCellarWindow(6.0, 2.75, -8.81, 0, 2.25, 1.08, true);
   buildCellarWindow(-11.81, 2.75, -2.5, Math.PI / 2, 2.15, 1.04, true);
   buildCellarWindow(-11.81, 2.75, 1.6, Math.PI / 2, 1.95, 1.0, false);
+
+  // Real 3D post-Soviet outdoor courtyard & dynamic sky visible through all 4 windows
+  const exterior = buildExteriorCourtyard(exteriorWells);
+  root.add(exterior.root);
 
   // Classic Soviet cast-iron ribbed radiators mounted below windows & wall runs
   buildRadiator(-6.2, 0.55, -8.62, 0, 12);
@@ -2113,11 +2248,13 @@ export function buildHideoutScene(tex: TextureLibrary, physics: BunkerPhysics): 
     radioLed,
     heaterGlow,
     windowGlassMat,
+    exterior,
     daylightWindows,
     giBounceLights,
     applyStationLevels,
     updateStashVisuals,
     dispose() {
+      exterior.dispose();
       parkourCourse.dispose();
       shootingRange.dispose();
       atmosphere.dispose();

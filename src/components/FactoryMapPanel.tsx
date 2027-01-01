@@ -1,6 +1,6 @@
 import { ArrowLeft, Compass, Layers, MapPin, Navigation, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import { FACTORY_EXTRACTS, FACTORY_LEVELS, FACTORY_SPAWNS, FACTORY_WORLD } from '../game/factoryMap';
+import { FACTORY_EXTRACTS, FACTORY_LEVELS, FACTORY_SPAWNS, FACTORY_WORLD } from '../game/factoryData';
 import { FactoryFloorId, FactorySpawnId, MapId } from '../game/types';
 
 interface FactoryMapPanelProps {

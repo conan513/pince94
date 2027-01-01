@@ -1385,14 +1385,13 @@ function drawImageToCanvas(tex: THREE.CanvasTexture, img: CanvasImageSource, ove
   const canvas = tex.image as HTMLCanvasElement;
   const imgW = img instanceof HTMLImageElement ? img.naturalWidth : img instanceof HTMLCanvasElement ? img.width : canvas.width;
   const imgH = img instanceof HTMLImageElement ? img.naturalHeight : img instanceof HTMLCanvasElement ? img.height : canvas.height;
-  if (imgW > 0 && imgH > 0 && (canvas.width !== imgW || canvas.height !== imgH)) {
-    canvas.width = imgW;
-    canvas.height = imgH;
-  }
   const ctx = canvas.getContext('2d')!;
   ctx.save();
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'high';
+  // Never resize an already-uploaded CanvasTexture (WebGL2 uses immutable texStorage2D).
+  // Fast 1:1 blit when dimensions match; bilinear scaling only when switching 512<->1024.
+  const sameSize = imgW === canvas.width && imgH === canvas.height;
+  ctx.imageSmoothingEnabled = !sameSize;
+  if (!sameSize) ctx.imageSmoothingQuality = 'medium';
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
   if (overlay) overlay(ctx, canvas.width);
@@ -1400,14 +1399,50 @@ function drawImageToCanvas(tex: THREE.CanvasTexture, img: CanvasImageSource, ove
   tex.needsUpdate = true;
 }
 
-function loadPackImage(url: string): Promise<HTMLImageElement | null> {
-  return new Promise((resolve) => {
-    const img = new Image();
-    img.decoding = 'async';
-    img.onload = () => resolve(img);
-    img.onerror = () => resolve(null);
-    img.src = url;
-  });
+const sharedImagePromises = new Map<string, Promise<HTMLImageElement | null>>();
+
+export function loadModernArchImage(url: string): Promise<HTMLImageElement | null> {
+  let promise = sharedImagePromises.get(url);
+  if (!promise) {
+    promise = new Promise((resolve) => {
+      const img = new Image();
+      img.decoding = 'async';
+      img.onload = () => resolve(img);
+      img.onerror = () => {
+        sharedImagePromises.delete(url);
+        resolve(null);
+      };
+      img.src = url;
+    });
+    sharedImagePromises.set(url, promise);
+  }
+  return promise;
+}
+
+function makeSolidCanvas(hex: string, size = 512): HTMLCanvasElement {
+  const c = document.createElement('canvas');
+  c.width = size;
+  c.height = size;
+  const ctx = c.getContext('2d')!;
+  ctx.fillStyle = hex;
+  ctx.fillRect(0, 0, size, size);
+  return c;
+}
+
+function makePlaceholderPbrSet(
+  anisotropy: number,
+  colorHex: string,
+  roughHex: string,
+  size = 512,
+  repeatX = 1,
+  repeatY = 1,
+): PbrTextureSet {
+  return {
+    map: configureTexture(makeSolidCanvas(colorHex, size), true, anisotropy, repeatX, repeatY, true),
+    bumpMap: configureTexture(makeSolidCanvas('#808080', size), false, anisotropy, repeatX, repeatY, true),
+    roughnessMap: configureTexture(makeSolidCanvas(roughHex, size), false, anisotropy, repeatX, repeatY, true),
+    normalMap: configureTexture(makeSolidCanvas('#8080ff', size), false, anisotropy, repeatX, repeatY, true),
+  };
 }
 
 function drawCrateStencilOverlay(ctx: CanvasRenderingContext2D, size: number): void {
@@ -1424,19 +1459,46 @@ function drawCrateStencilOverlay(ctx: CanvasRenderingContext2D, size: number): v
   ctx.restore();
 }
 
-export function createTextureLibrary(renderer: THREE.WebGLRenderer): TextureLibrary {
+export function createTextureLibrary(
+  renderer: THREE.WebGLRenderer,
+  initialPack: 'modernarch' | 'procedural' = 'modernarch',
+): TextureLibrary {
   const anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
-  const concreteFloor = attachNormalPlaceholder(buildConcreteFloor(anisotropy), anisotropy);
-  const bunkerWall = attachNormalPlaceholder(buildBunkerWall(anisotropy, 1, 1, 202, true), anisotropy);
-  const pillarConcrete = attachNormalPlaceholder(buildBunkerWall(anisotropy, 1, 1, 277, false), anisotropy);
-  const brickWall = attachNormalPlaceholder(buildBrickWall(anisotropy), anisotropy);
-  const ceilingConcrete = attachNormalPlaceholder(buildCeilingConcrete(anisotropy), anisotropy);
-  const rustedMetal = attachNormalPlaceholder(buildMetalSet(111, '#58524a', 1.0, anisotropy, 1, 1, true), anisotropy);
-  const oliveSteel = attachNormalPlaceholder(buildMetalSet(222, '#49533f', 0.35, anisotropy, 1, 1, false), anisotropy);
-  const galvanizedSteel = attachNormalPlaceholder(buildMetalSet(333, '#838788', 0.14, anisotropy, 2, 1, false), anisotropy);
-  const crateWood = attachNormalPlaceholder(buildWoodSet(444, '#7d6542', 4, true, anisotropy), anisotropy);
-  const workbenchWood = attachNormalPlaceholder(buildWoodSet(555, '#685137', 5, false, anisotropy), anisotropy);
-  const medTile = attachNormalPlaceholder(buildMedTile(anisotropy), anisotropy);
+  const useLazyProc = initialPack === 'modernarch';
+
+  const concreteFloor = useLazyProc
+    ? makePlaceholderPbrSet(anisotropy, '#5a5c5a', '#c8c8c8', 512, 6, 4.5)
+    : attachNormalPlaceholder(buildConcreteFloor(anisotropy), anisotropy);
+  const bunkerWall = useLazyProc
+    ? makePlaceholderPbrSet(anisotropy, '#6a726d', '#d0d0d0', 1024)
+    : attachNormalPlaceholder(buildBunkerWall(anisotropy, 1, 1, 202, true), anisotropy);
+  const pillarConcrete = useLazyProc
+    ? makePlaceholderPbrSet(anisotropy, '#686a67', '#d2d2d2', 512)
+    : attachNormalPlaceholder(buildBunkerWall(anisotropy, 1, 1, 277, false), anisotropy);
+  const brickWall = useLazyProc
+    ? makePlaceholderPbrSet(anisotropy, '#6b4739', '#e0e0e0', 1024, 2.5, 1.5)
+    : attachNormalPlaceholder(buildBrickWall(anisotropy), anisotropy);
+  const ceilingConcrete = useLazyProc
+    ? makePlaceholderPbrSet(anisotropy, '#555754', '#dcdcdc', 512, 5, 4)
+    : attachNormalPlaceholder(buildCeilingConcrete(anisotropy), anisotropy);
+  const rustedMetal = useLazyProc
+    ? makePlaceholderPbrSet(anisotropy, '#58524a', '#a8a8a8', 512)
+    : attachNormalPlaceholder(buildMetalSet(111, '#58524a', 1.0, anisotropy, 1, 1, true), anisotropy);
+  const oliveSteel = useLazyProc
+    ? makePlaceholderPbrSet(anisotropy, '#49533f', '#8e8e8e', 512)
+    : attachNormalPlaceholder(buildMetalSet(222, '#49533f', 0.35, anisotropy, 1, 1, false), anisotropy);
+  const galvanizedSteel = useLazyProc
+    ? makePlaceholderPbrSet(anisotropy, '#838788', '#787878', 512, 2, 1)
+    : attachNormalPlaceholder(buildMetalSet(333, '#838788', 0.14, anisotropy, 2, 1, false), anisotropy);
+  const crateWood = useLazyProc
+    ? makePlaceholderPbrSet(anisotropy, '#7d6542', '#c8c8c8', 512)
+    : attachNormalPlaceholder(buildWoodSet(444, '#7d6542', 4, true, anisotropy), anisotropy);
+  const workbenchWood = useLazyProc
+    ? makePlaceholderPbrSet(anisotropy, '#685137', '#b8b8b8', 512)
+    : attachNormalPlaceholder(buildWoodSet(555, '#685137', 5, false, anisotropy), anisotropy);
+  const medTile = useLazyProc
+    ? makePlaceholderPbrSet(anisotropy, '#9aa8a0', '#606060', 512, 2, 2)
+    : attachNormalPlaceholder(buildMedTile(anisotropy), anisotropy);
 
   const rugMap = buildRugMap(anisotropy);
   const exitSignMap = buildExitSignMap(anisotropy);
@@ -1487,41 +1549,56 @@ export function createTextureLibrary(renderer: THREE.WebGLRenderer): TextureLibr
     dustDotMap,
   ];
 
-  // Snapshot original procedural canvases once so pack toggling is instant & lossless
-  const packSpecs: {
+  interface PackSpec {
     key: string;
     set: PbrTextureSet;
     overlay?: (ctx: CanvasRenderingContext2D, size: number) => void;
-    procMap: HTMLCanvasElement;
-    procRough: HTMLCanvasElement;
-    procNorm: HTMLCanvasElement;
-  }[] = [
-    { key: 'concrete_floor', set: concreteFloor },
-    { key: 'bunker_wall', set: bunkerWall },
-    { key: 'pillar_concrete', set: pillarConcrete },
-    { key: 'brick_wall', set: brickWall },
-    { key: 'ceiling_concrete', set: ceilingConcrete },
-    { key: 'rusted_metal', set: rustedMetal },
-    { key: 'olive_steel', set: oliveSteel },
-    { key: 'galvanized_steel', set: galvanizedSteel },
-    { key: 'crate_wood', set: crateWood, overlay: drawCrateStencilOverlay },
-    { key: 'workbench_wood', set: workbenchWood },
-    { key: 'med_tile', set: medTile },
+    buildProc: () => Omit<PbrTextureSet, 'normalMap'>;
+    procMap: HTMLCanvasElement | null;
+    procRough: HTMLCanvasElement | null;
+    procNorm: HTMLCanvasElement | null;
+  }
+
+  const packSpecs: PackSpec[] = [
+    { key: 'concrete_floor', set: concreteFloor, buildProc: () => buildConcreteFloor(anisotropy) },
+    { key: 'bunker_wall', set: bunkerWall, buildProc: () => buildBunkerWall(anisotropy, 1, 1, 202, true) },
+    { key: 'pillar_concrete', set: pillarConcrete, buildProc: () => buildBunkerWall(anisotropy, 1, 1, 277, false) },
+    { key: 'brick_wall', set: brickWall, buildProc: () => buildBrickWall(anisotropy) },
+    { key: 'ceiling_concrete', set: ceilingConcrete, buildProc: () => buildCeilingConcrete(anisotropy) },
+    { key: 'rusted_metal', set: rustedMetal, buildProc: () => buildMetalSet(111, '#58524a', 1.0, anisotropy, 1, 1, true) },
+    { key: 'olive_steel', set: oliveSteel, buildProc: () => buildMetalSet(222, '#49533f', 0.35, anisotropy, 1, 1, false) },
+    { key: 'galvanized_steel', set: galvanizedSteel, buildProc: () => buildMetalSet(333, '#838788', 0.14, anisotropy, 2, 1, false) },
+    { key: 'crate_wood', set: crateWood, overlay: drawCrateStencilOverlay, buildProc: () => buildWoodSet(444, '#7d6542', 4, true, anisotropy) },
+    { key: 'workbench_wood', set: workbenchWood, buildProc: () => buildWoodSet(555, '#685137', 5, false, anisotropy) },
+    { key: 'med_tile', set: medTile, buildProc: () => buildMedTile(anisotropy) },
   ].map((entry) => ({
     ...entry,
-    procMap: snapshotCanvas(entry.set.map),
-    procRough: snapshotCanvas(entry.set.roughnessMap),
-    procNorm: snapshotCanvas(entry.set.normalMap),
+    procMap: useLazyProc ? null : snapshotCanvas(entry.set.map),
+    procRough: useLazyProc ? null : snapshotCanvas(entry.set.roughnessMap),
+    procNorm: useLazyProc ? null : snapshotCanvas(entry.set.normalMap),
   }));
+
+  const ensureSpecProcedural = (spec: PackSpec) => {
+    if (spec.procMap && spec.procRough && spec.procNorm) return;
+    const generated = attachNormalPlaceholder(spec.buildProc(), anisotropy);
+    spec.procMap = snapshotCanvas(generated.map);
+    spec.procRough = snapshotCanvas(generated.roughnessMap);
+    spec.procNorm = snapshotCanvas(generated.normalMap);
+    generated.map.dispose();
+    generated.bumpMap.dispose();
+    generated.roughnessMap.dispose();
+    generated.normalMap.dispose();
+  };
 
   const listeners = new Set<() => void>();
   const notifyListeners = () => {
     for (const cb of listeners) cb();
   };
 
-  let activePack: 'modernarch' | 'procedural' = 'procedural';
+  let activePack: 'modernarch' | 'procedural' = useLazyProc ? 'modernarch' : 'procedural';
   let packReqId = 0;
   let disposed = false;
+  let modernArchLoaded = false;
   let cachedImages: Map<string, { map: HTMLImageElement | null; normal: HTMLImageElement | null; rough: HTMLImageElement | null }> | null = null;
 
   const applyModernArchImages = (
@@ -1529,41 +1606,27 @@ export function createTextureLibrary(renderer: THREE.WebGLRenderer): TextureLibr
   ) => {
     for (const spec of packSpecs) {
       const entry = cache.get(spec.key);
-      if (!entry) continue;
-      if (entry.map) drawImageToCanvas(spec.set.map, entry.map, spec.overlay);
-      if (entry.normal) drawImageToCanvas(spec.set.normalMap, entry.normal);
-      if (entry.rough) drawImageToCanvas(spec.set.roughnessMap, entry.rough);
+      if (!entry || !entry.map || !entry.normal || !entry.rough) {
+        ensureSpecProcedural(spec);
+      }
+      if (entry?.map) drawImageToCanvas(spec.set.map, entry.map, spec.overlay);
+      else drawImageToCanvas(spec.set.map, spec.procMap!);
+      if (entry?.normal) drawImageToCanvas(spec.set.normalMap, entry.normal);
+      else drawImageToCanvas(spec.set.normalMap, spec.procNorm!);
+      if (entry?.rough) drawImageToCanvas(spec.set.roughnessMap, entry.rough);
+      else drawImageToCanvas(spec.set.roughnessMap, spec.procRough!);
     }
     notifyListeners();
   };
 
-  const setTexturePack = (pack: 'modernarch' | 'procedural') => {
-    if (pack === activePack && (pack === 'procedural' || cachedImages)) return;
-    activePack = pack;
-    const reqId = ++packReqId;
-
-    if (pack === 'procedural') {
-      for (const spec of packSpecs) {
-        drawImageToCanvas(spec.set.map, spec.procMap);
-        drawImageToCanvas(spec.set.roughnessMap, spec.procRough);
-        drawImageToCanvas(spec.set.normalMap, spec.procNorm);
-      }
-      notifyListeners();
-      return;
-    }
-
-    if (cachedImages) {
-      applyModernArchImages(cachedImages);
-      return;
-    }
-
+  const loadModernArch = (reqId: number) => {
     const base = '/textures/modernarch';
     Promise.all(
       packSpecs.map(async (spec) => {
         const [map, normal, rough] = await Promise.all([
-          loadPackImage(`${base}/${spec.key}_map.png?v=3`),
-          loadPackImage(`${base}/${spec.key}_normal.png?v=3`),
-          loadPackImage(`${base}/${spec.key}_rough.png?v=3`),
+          loadModernArchImage(`${base}/${spec.key}_map.webp`),
+          loadModernArchImage(`${base}/${spec.key}_normal.webp`),
+          loadModernArchImage(`${base}/${spec.key}_rough.webp`),
         ]);
         return { key: spec.key, map, normal, rough };
       }),
@@ -1574,11 +1637,41 @@ export function createTextureLibrary(renderer: THREE.WebGLRenderer): TextureLibr
         cache.set(r.key, { map: r.map, normal: r.normal, rough: r.rough });
       }
       cachedImages = cache;
+      modernArchLoaded = true;
       if (reqId === packReqId && activePack === 'modernarch') {
         applyModernArchImages(cache);
       }
     });
   };
+
+  const setTexturePack = (pack: 'modernarch' | 'procedural') => {
+    if (pack === activePack && (pack === 'procedural' || modernArchLoaded || packReqId > 0)) return;
+    activePack = pack;
+    const reqId = ++packReqId;
+
+    if (pack === 'procedural') {
+      for (const spec of packSpecs) {
+        ensureSpecProcedural(spec);
+        drawImageToCanvas(spec.set.map, spec.procMap!);
+        drawImageToCanvas(spec.set.roughnessMap, spec.procRough!);
+        drawImageToCanvas(spec.set.normalMap, spec.procNorm!);
+      }
+      notifyListeners();
+      return;
+    }
+
+    if (cachedImages) {
+      applyModernArchImages(cachedImages);
+      return;
+    }
+
+    loadModernArch(reqId);
+  };
+
+  if (useLazyProc) {
+    packReqId = 1;
+    loadModernArch(packReqId);
+  }
 
   const onTextureUpdate = (cb: () => void) => {
     listeners.add(cb);

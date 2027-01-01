@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { FACTORY_LEVELS } from './factoryMap';
+import { FACTORY_LEVELS } from './factoryData';
 import { BunkerPhysics, GROUP_DEFAULT } from './physics';
 import { HumanoidRagdoll, RagdollBoneName } from './ragdoll';
 

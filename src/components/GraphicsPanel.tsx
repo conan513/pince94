@@ -1,4 +1,5 @@
 import { RotateCcw, Sliders, Sun, X } from 'lucide-react';
+import { DEFAULT_GRAPHICS } from '../game/hideoutData';
 import { formatHourClock, TIME_OF_DAY_PRESETS } from '../game/timeOfDay';
 import { EngineTelemetry, GraphicsSettings } from '../game/types';
 
@@ -41,23 +42,48 @@ export function GraphicsPanel({
     onChange({ ...settings, [k]: v });
   };
 
+  const isDefault = (Object.keys(DEFAULT_GRAPHICS) as (keyof GraphicsSettings)[]).every((k) => {
+    const cur = settings[k] ?? DEFAULT_GRAPHICS[k];
+    const def = DEFAULT_GRAPHICS[k];
+    return typeof cur === 'number' && typeof def === 'number' ? Math.abs(cur - def) < 1e-4 : cur === def;
+  });
+
+  const handleResetDefaults = () => {
+    onChange({ ...DEFAULT_GRAPHICS });
+  };
+
   return (
     <div className="fixed inset-0 z-30 flex items-center justify-center bg-[#090a0b]/82 p-4">
       <div className="flex max-h-[88vh] w-full max-w-[680px] flex-col border border-[#5a564c]/60 bg-[#141617] shadow-2xl">
-        <div className="flex items-center justify-between border-b border-[#3a3b38] px-5 py-3.5">
-          <div className="flex items-center gap-2.5">
-            <Sliders className="h-4 w-4 text-[#c89d54]" />
-            <h2 className="font-display text-2xl font-semibold tracking-wide text-[#ece7dc]">
+        <div className="flex items-center justify-between gap-2 border-b border-[#3a3b38] px-5 py-3.5">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Sliders className="h-4 w-4 shrink-0 text-[#c89d54]" />
+            <h2 className="font-display text-2xl font-semibold tracking-wide text-[#ece7dc] truncate">
               Grafika, hang és fizika
             </h2>
           </div>
-          <button
-            onClick={onClose}
-            className="flex items-center gap-1 border border-[#4a4b45] bg-[#1e2122] px-3 py-1.5 text-xs font-medium text-[#ddd8cd] hover:border-[#c89d54] transition-colors cursor-pointer"
-          >
-            <X className="h-3.5 w-3.5" />
-            Bezárás
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              onClick={handleResetDefaults}
+              disabled={isDefault}
+              title="Alapértelmezett grafikai és hangbeállítások visszaállítása"
+              className={`flex items-center gap-1.5 border px-3 py-1.5 text-xs font-medium transition-colors ${
+                isDefault
+                  ? 'border-[#323430] bg-[#181a1b] text-[#6d6a62] cursor-default'
+                  : 'border-[#c89d54]/70 bg-[#2a2315] text-[#f0d08a] hover:border-[#e6b862] hover:bg-[#362c1a] cursor-pointer'
+              }`}
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              Alapbeállítások
+            </button>
+            <button
+              onClick={onClose}
+              className="flex items-center gap-1 border border-[#4a4b45] bg-[#1e2122] px-3 py-1.5 text-xs font-medium text-[#ddd8cd] hover:border-[#c89d54] transition-colors cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" />
+              Bezárás
+            </button>
+          </div>
         </div>
 
         <div className="space-y-5 overflow-y-auto p-6 bunker-scroll">

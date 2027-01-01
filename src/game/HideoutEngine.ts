@@ -11,8 +11,9 @@ import { BunkerAudio } from './audio';
 import { STATIONS } from './hideoutData';
 import { BunkerPhysics, DynamicProp, GROUP_DEFAULT } from './physics';
 import { HumanoidRagdoll } from './ragdoll';
-import { buildFactoryMap, BuiltFactoryMap, FACTORY_SPAWNS } from './factoryMap';
-import { FactoryAIManager } from './factoryAI';
+import { FACTORY_SPAWNS } from './factoryData';
+import type { BuiltFactoryMap } from './factoryMap';
+import type { FactoryAIManager } from './factoryAI';
 import { buildHideoutScene, BuiltHideout } from './sceneBuilder';
 import { createTextureLibrary, TextureLibrary } from './textures';
 import {
@@ -21,6 +22,7 @@ import {
   getLocalRealHour,
 } from './timeOfDay';
 import { buildTrueBodyRig, TrueBodyRig } from './trueBody';
+import { VolumetricLightPass } from './volumetricPass';
 import {
   AntiAliasingMode,
   EngineTelemetry,
@@ -292,7 +294,7 @@ const NeuralClarityShader = {
       float m = max(max(max(l0, l1), max(l2, l3)), max(max(l4, l5), max(l6, max(l7, l8))));
       float avg = (l0 + l1 + l2 + l3 + l4 + l5 + l6 + l7 + l8) / 9.0;
       float probe = mix(avg, m, 0.65);
-      return smoothstep(0.56, 0.94, probe);
+      return smoothstep(0.76, 0.98, probe);
     }
 
     void main() {
@@ -363,12 +365,12 @@ const NeuralClarityShader = {
           texture2D(tDiffuse, clamp(uvCenter - vec2(0.0, hRad * aspect), vec2(0.001), vec2(0.999))).rgb
         ) * 0.25;
         float hLum = dot(hNear, vec3(0.2126, 0.7152, 0.0722));
-        float haloMask = max(hLum - 0.70, 0.0);
-        col += mix(vec3(0.96, 0.94, 0.90), vec3(1.0, 0.80, 0.62), 0.35) * haloMask * 0.34 * uLensEffects;
+        float haloMask = max(hLum - 0.88, 0.0);
+        col += mix(vec3(0.96, 0.94, 0.90), vec3(1.0, 0.80, 0.62), 0.30) * haloMask * 0.11 * uLensEffects;
 
-        // 2. Real-world milky optical veil & subtle glass smear from bright windows and bulbs
-        vec3 dirtGlare = vec3(1.0, 0.84, 0.66) * (uFlash * 0.95);
-        vec3 flareAcc = vec3(1.0, 0.80, 0.54) * uFlash * (0.12 + 0.16 * (1.0 - rNorm));
+        // 2. Real-world tight optical veil & subtle glass smear from bright windows and bulbs
+        vec3 dirtGlare = vec3(1.0, 0.84, 0.66) * (uFlash * 0.85);
+        vec3 flareAcc = vec3(1.0, 0.80, 0.54) * uFlash * (0.10 + 0.12 * (1.0 - rNorm));
         vec2 curAsp = vec2(uvCenter.x * aspect, uvCenter.y);
 
         for (int i = 0; i < 6; i++) {
@@ -382,27 +384,26 @@ const NeuralClarityShader = {
           vec2 dVec = curAsp - lpAsp;
           float dLen = length(dVec);
 
-          // Soft milky atmospheric veiling glare spreading across the protective lens glass
-          float veilWide = exp(-dLen * dLen * 2.2) * 0.20 + exp(-dLen * dLen * 0.75) * 0.065;
-          float scatter = exp(-dLen * dLen * 6.4) * 0.55 + veilWide;
+          // Subtle tight atmospheric veil around bright light cores only (never washes out the room)
+          float veilWide = exp(-dLen * dLen * 4.2) * 0.055 + exp(-dLen * dLen * 1.6) * 0.016;
+          float scatter = exp(-dLen * dLen * 10.5) * 0.24 + veilWide;
           dirtGlare += lTint * scatter * vis;
 
           if (uLensFlare > 0.01) {
-            // Natural bright core bloom + broad milky glare halo (real cheap action-cam acrylic lens!)
-            flareAcc += lTint * (exp(-dLen * dLen * 18.0) * 0.16 + veilWide * 0.34) * vis;
+            flareAcc += lTint * (exp(-dLen * dLen * 28.0) * 0.065 + veilWide * 0.14) * vis;
 
             // Delicate horizontal protective-glass micro-scratch streak centered strictly on the light
-            float streak = exp(-abs(dVec.y) * 112.0) * exp(-abs(dVec.x) * 3.8);
-            flareAcc += mix(vec3(0.84, 0.91, 1.0), lTint, 0.55) * streak * 0.16 * vis;
+            float streak = exp(-abs(dVec.y) * 145.0) * exp(-abs(dVec.x) * 4.8);
+            flareAcc += mix(vec3(0.84, 0.91, 1.0), lTint, 0.55) * streak * 0.065 * vis;
           }
         }
 
         // Apply subtle light-reactive outer protective glass dust & faint scratches
         if (uLensDirt > 0.01) {
           float dirtTex = texture2D(tLensDirt, vUv).r;
-          float edgeStay = smoothstep(0.52, 0.99, rNorm) * 0.032;
+          float edgeStay = smoothstep(0.56, 0.99, rNorm) * 0.025;
           vec3 ambientLift = mix(col, vec3(0.72, 0.71, 0.66), 0.35) * edgeStay;
-          col += (dirtGlare * 0.42 + ambientLift) * dirtTex * uLensDirt * uLensEffects;
+          col += (dirtGlare * 0.28 + ambientLift) * dirtTex * uLensDirt * uLensEffects;
         }
 
         if (uLensFlare > 0.01) {
@@ -443,7 +444,7 @@ const NeuralClarityShader = {
 
       // Continuous authentic low-light CMOS ISO sensor noise driven by live camera auto-gain!
       float liveGain = uUseAdapt > 0.5 ? texture2D(tAdapt, vec2(0.5)).g : 1.0;
-      float isoBoost = smoothstep(0.95, 2.55, liveGain);
+      float isoBoost = smoothstep(0.95, 2.20, liveGain);
       // Faint dark-current shadow lift when the bodycam boosts ISO in dark corners
       col = clamp(col + vec3(0.011, 0.014, 0.012) * isoBoost * shadowW * uOptics, 0.0, 1.0);
       float isoBase = uLensEffects * (0.024 + 0.022 * uOptics) * (1.0 + isoBoost * 1.45) * (1.0 - smoothstep(0.04, 0.68, lum));
@@ -521,8 +522,8 @@ class EyeAdaptationPass extends Pass {
               float fx = tileOrigin.x + (float(ix) + 0.5) * (1.0 / 32.0);
               vec3 c = texture2D(tScene, clamp(vec2(fx, fy), vec2(0.002), vec2(0.998))).rgb;
               float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
-              // Clamp extreme single-pixel dust sparks & puddle speculars before averaging!
-              lum = clamp(lum, 0.012, 2.2);
+              // Clamp extreme single-pixel specular spikes while preserving true bright daylight HDR range
+              lum = clamp(lum, 0.012, 18.0);
               sumLog += log2(lum);
             }
           }
@@ -540,11 +541,11 @@ class EyeAdaptationPass extends Pass {
         tTiles: { value: this.downsampleRT.texture },
         tPrevLum: { value: this.rtA.texture },
         uDt: { value: 0.016 },
-        uAdaptUp: { value: 1.85 },   // smooth iris stop-down when panning into bright windows
-        uAdaptDown: { value: 1.15 }, // smooth CMOS auto-gain ramp-up in dark concrete corners
-        uTargetKey: { value: 0.145 },
-        uMinExp: { value: 0.34 },
-        uMaxExp: { value: 2.55 },
+        uAdaptUp: { value: 3.4 },    // responsive iris stop-down when panning into bright daylight
+        uAdaptDown: { value: 1.25 }, // smooth CMOS auto-gain ramp-up in dark concrete corners
+        uTargetKey: { value: 0.115 },
+        uMinExp: { value: 0.10 },
+        uMaxExp: { value: 2.20 },
         uReset: { value: 1.0 },
       },
       vertexShader: /* glsl */ `
@@ -569,21 +570,25 @@ class EyeAdaptationPass extends Pass {
         void main() {
           float sumLog = 0.0;
           float sumW = 0.0;
+          float maxLog = -6.4;
           for (int iy = 0; iy < 8; iy++) {
             float fy = (float(iy) + 0.5) * (1.0 / 8.0);
             for (int ix = 0; ix < 8; ix++) {
               float fx = (float(ix) + 0.5) * (1.0 / 8.0);
               vec2 p = vec2(fx, fy) - 0.5;
-              float w = exp(-dot(p, p) * 1.8);
+              float w = exp(-dot(p, p) * 2.2);
               float tileLog = texture2D(tTiles, vec2(fx, fy)).r;
               sumLog += tileLog * w;
               sumW += w;
+              maxLog = max(maxLog, tileLog * mix(0.65, 1.0, w));
             }
           }
-          float targetLog = clamp(sumLog / max(0.0001, sumW), -6.4, 2.0);
+          float avgLog = sumLog / max(0.0001, sumW);
+          // Highlight-aware metering so bright daylight windows and sunlit floors stop down the camera iris naturally
+          float targetLog = clamp(mix(avgLog, maxLog, 0.32), -6.0, 4.2);
           float prevRaw = texture2D(tPrevLum, vec2(0.5)).r;
           // Explicit ternary prevents uninitialized HalfFloat NaN contamination on frame 1
-          float prevLog = (uReset > 0.5 || prevRaw != prevRaw) ? targetLog : clamp(prevRaw, -6.4, 2.0);
+          float prevLog = (uReset > 0.5 || prevRaw != prevRaw) ? targetLog : clamp(prevRaw, -6.0, 4.2);
           float speed = targetLog > prevLog ? uAdaptUp : uAdaptDown;
           float alpha = uReset > 0.5 ? 1.0 : clamp(1.0 - exp(-speed * uDt), 0.0, 1.0);
           float nextLog = uReset > 0.5 ? targetLog : mix(prevLog, targetLog, alpha);
@@ -618,7 +623,7 @@ class EyeAdaptationPass extends Pass {
         void main() {
           vec4 tex = texture2D(tDiffuse, vUv);
           float rawExp = texture2D(tAdapt, vec2(0.5)).g;
-          float autoExp = rawExp != rawExp ? 1.0 : clamp(rawExp, 0.25, 3.0);
+          float autoExp = rawExp != rawExp ? 1.0 : clamp(rawExp, 0.08, 2.6);
           float mult = mix(1.0, autoExp, uEnabled);
           gl_FragColor = vec4(tex.rgb * mult, tex.a);
         }
@@ -719,6 +724,15 @@ class BunkerSSAOPass extends Pass {
   private halfW = 640;
   private halfH = 360;
   public aoEnabled = true;
+  public needsDepthOnly = false;
+
+  public get depthTexture(): THREE.DepthTexture {
+    return this.normalDepthRT.depthTexture!;
+  }
+
+  public addSkipRoot(obj: THREE.Object3D): void {
+    this.skipRoots.push(obj);
+  }
 
   constructor(
     scene: THREE.Scene,
@@ -884,19 +898,20 @@ class BunkerSSAOPass extends Pass {
           ao = mix(ao, 1.0, smoothstep(14.0, 26.0, d));
           ao = clamp(ao, 0.24, 1.0);
 
-          // 2. Wide 8-tap real-time Screen-Space Color-Bleed GI (SSGI)
-          // Samples true HDR surface colors nearby (red brick, teal dado, med tiles, lamps, sun patch!)
+          // 2. Smooth 16-tap real-time Screen-Space Color-Bleed GI (SSGI)
+          // Samples true HDR surface colors nearby with soft cross-filtering to eliminate polka-dot noise
           vec3 giAccum = vec3(0.0);
           float giWeight = 0.0;
-          const int GI_SAMPLES = 8;
+          const int GI_SAMPLES = 16;
+          vec2 pOff = 2.0 / max(uResolution, vec2(1.0));
           for (int i = 0; i < GI_SAMPLES; i++) {
             float fi = (float(i) + 0.35) / float(GI_SAMPLES);
-            float phi = float(i) * 2.39996323 + angle * 0.7 + 1.1;
+            float phi = float(i) * 2.39996323 + angle * 0.5 + 1.1;
             float rad = sqrt(fi);
             float zH = sqrt(max(0.04, 1.0 - fi * 0.85));
             vec3 hemi = normalize(vec3(cos(phi) * rad, sin(phi) * rad, zH));
             vec3 sampleDir = tangent * hemi.x + bitangent * hemi.y + normal * hemi.z;
-            float scale = mix(0.28, 1.0, fi);
+            float scale = mix(0.24, 1.0, fi);
             vec3 samplePos = pos + sampleDir * (uGIRadius * scale);
 
             vec2 sUv = projectToUv(samplePos);
@@ -917,26 +932,30 @@ class BunkerSSAOPass extends Pass {
             vec3 sNormEnc = texture2D(tNormal, sUv).rgb * 2.0 - 1.0;
             float snLen = length(sNormEnc);
             vec3 sNorm = snLen > 0.01 ? (sNormEnc / snLen) : -dir;
-            // Bounce favors surfaces actually facing our pixel (stops flat walls glowing into themselves)
             float cosEmit = smoothstep(-0.15, 0.55, dot(sNorm, -dir));
             if (cosEmit < 0.02) continue;
 
             float atten = 1.0 / (1.0 + dist * dist * 0.55);
-            float rangeFade = 1.0 - smoothstep(uGIRadius * 0.75, uGIRadius * 1.45, dist);
+            float rangeFade = 1.0 - smoothstep(uGIRadius * 0.72, uGIRadius * 1.45, dist);
             float w = cosRecv * cosEmit * atten * rangeFade;
 
-            vec3 sCol = texture2D(tDiffuse, sUv).rgb;
-            // Clamp bright bulb/window spikes so color bleed stays silky natural with zero neon blobs
-            sCol = min(sCol, vec3(2.4));
-            // Subtle Beer-Lambert chroma boost typical of real multi-bounce colored GI
+            // Soft 5-tap radiance average prevents bright flashlight/specular pinpoints from creating blotches
+            vec3 sCol = (
+              texture2D(tDiffuse, sUv).rgb * 0.4 +
+              texture2D(tDiffuse, clamp(sUv + vec2(pOff.x, 0.0), vec2(0.002), vec2(0.998))).rgb * 0.15 +
+              texture2D(tDiffuse, clamp(sUv - vec2(pOff.x, 0.0), vec2(0.002), vec2(0.998))).rgb * 0.15 +
+              texture2D(tDiffuse, clamp(sUv + vec2(0.0, pOff.y), vec2(0.002), vec2(0.998))).rgb * 0.15 +
+              texture2D(tDiffuse, clamp(sUv - vec2(0.0, pOff.y), vec2(0.002), vec2(0.998))).rgb * 0.15
+            );
+            sCol = min(sCol, vec3(1.15));
             float luma = dot(sCol, vec3(0.2126, 0.7152, 0.0722));
-            sCol = max(vec3(0.0), mix(vec3(luma), sCol, 1.38));
+            sCol = max(vec3(0.0), mix(vec3(luma), sCol, 1.32));
 
             giAccum += sCol * w;
             giWeight += w;
           }
 
-          vec3 gi = giWeight > 0.001 ? (giAccum / max(giWeight, 1.35)) : vec3(0.0);
+          vec3 gi = giWeight > 0.001 ? (giAccum / max(giWeight, 2.15)) : vec3(0.0);
           gi *= 1.0 - smoothstep(14.0, 26.0, d);
           gl_FragColor = vec4(gi, ao);
         }
@@ -951,6 +970,7 @@ class BunkerSSAOPass extends Pass {
         tNormal: { value: this.normalDepthRT.texture },
         tDepth: { value: depthTex },
         uTexel: { value: new THREE.Vector2(1 / this.halfW, 1 / this.halfH) },
+        uStep: { value: 1.0 },
         uNear: { value: camera.near },
         uFar: { value: camera.far },
       },
@@ -966,6 +986,7 @@ class BunkerSSAOPass extends Pass {
         uniform sampler2D tNormal;
         uniform sampler2D tDepth;
         uniform vec2 uTexel;
+        uniform float uStep;
         uniform float uNear;
         uniform float uFar;
         varying vec2 vUv;
@@ -981,13 +1002,14 @@ class BunkerSSAOPass extends Pass {
           vec3 sumGI = vec3(0.0);
           float sumAO = 0.0;
           float sumW = 0.0;
+          vec2 stride = uTexel * uStep;
           for (int y = -2; y <= 2; y++) {
             for (int x = -2; x <= 2; x++) {
-              vec2 uv = clamp(vUv + vec2(float(x), float(y)) * uTexel, vec2(0.001), vec2(0.999));
+              vec2 uv = clamp(vUv + vec2(float(x), float(y)) * stride, vec2(0.001), vec2(0.999));
               float d = linearDepth(texture2D(tDepth, uv).r);
               vec3 n = normalize(texture2D(tNormal, uv).rgb * 2.0 - 1.0 + vec3(0.0, 0.0, 1e-4));
               float dDiff = abs(d - centerD);
-              float spatial = exp(-float(x * x + y * y) * 0.22);
+              float spatial = exp(-float(x * x + y * y) * 0.2);
               float depthW = exp(-dDiff * 7.5);
               float normW = pow(max(0.0, dot(centerN, n)), 6.0);
               float w = spatial * depthW * max(0.02, normW);
@@ -1008,11 +1030,11 @@ class BunkerSSAOPass extends Pass {
     this.compMat = new THREE.ShaderMaterial({
       uniforms: {
         tDiffuse: { value: null },
-        tAO: { value: this.aoBlurRT.texture },
+        tAO: { value: this.aoRT.texture },
         tFgMask: { value: this.fgMaskRT.texture },
         uEnabled: { value: 1.0 },
         uPower: { value: 1.16 },
-        uGIStrength: { value: 0.72 },
+        uGIStrength: { value: 0.48 },
       },
       vertexShader: /* glsl */ `
         varying vec2 vUv;
@@ -1070,7 +1092,7 @@ class BunkerSSAOPass extends Pass {
     writeBuffer: THREE.WebGLRenderTarget,
     readBuffer: THREE.WebGLRenderTarget,
   ): void {
-    if (this.aoEnabled) {
+    if (this.aoEnabled || this.needsDepthOnly) {
       // Sync live camera projection uniforms (FOV zoom / ADS)
       this.aoMat.uniforms.uAspect.value = this.camera.aspect;
       this.aoMat.uniforms.uTanHalfFov.value = Math.tan(THREE.MathUtils.degToRad(this.camera.fov * 0.5));
@@ -1130,7 +1152,7 @@ class BunkerSSAOPass extends Pass {
       this.hiddenTmp.length = 0;
 
       // Build lightweight half-res foreground mask for weaponRoot & trueBody so world AO never bleeds through them
-      if (this.fgMaskRoots.length > 0) {
+      if (this.aoEnabled && this.fgMaskRoots.length > 0) {
         const fgHidden: THREE.Object3D[] = [];
         const activeFg = this.fgMaskRoots.filter((r) => r.visible);
         if (activeFg.length > 0) {
@@ -1168,14 +1190,23 @@ class BunkerSSAOPass extends Pass {
       this.scene.fog = prevFog;
       renderer.shadowMap.autoUpdate = prevShadow;
 
-      // 2. Compute half-res SSAO + real-time Screen-Space Color-Bleed GI from linear HDR color
-      this.aoMat.uniforms.tDiffuse.value = readBuffer.texture;
-      renderer.setRenderTarget(this.aoRT);
-      this.aoQuad.render(renderer);
+      if (this.aoEnabled) {
+        // 2. Compute half-res SSAO + real-time Screen-Space Color-Bleed GI from linear HDR color
+        this.aoMat.uniforms.tDiffuse.value = readBuffer.texture;
+        renderer.setRenderTarget(this.aoRT);
+        this.aoQuad.render(renderer);
 
-      // 3. Bilateral edge- & normal-preserving blur (smooths GI irradiance + AO together)
-      renderer.setRenderTarget(this.aoBlurRT);
-      this.blurQuad.render(renderer);
+        // 3. Two-pass ping-pong à-trous bilateral blur (stride 1 then stride 3) for silky-smooth GI bounce
+        this.blurMat.uniforms.tAO.value = this.aoRT.texture;
+        this.blurMat.uniforms.uStep.value = 1.0;
+        renderer.setRenderTarget(this.aoBlurRT);
+        this.blurQuad.render(renderer);
+
+        this.blurMat.uniforms.tAO.value = this.aoBlurRT.texture;
+        this.blurMat.uniforms.uStep.value = 3.0;
+        renderer.setRenderTarget(this.aoRT);
+        this.blurQuad.render(renderer);
+      }
     }
 
     // 4. Multiply SSAO directly onto linear HDR buffer (masked off foreground weapon/body)
@@ -1344,6 +1375,7 @@ export class HideoutEngine {
   private camera: THREE.PerspectiveCamera;
   private composer: EffectComposer | null = null;
   private ssaoPass: BunkerSSAOPass | null = null;
+  private volumetricPass: VolumetricLightPass | null = null;
   private bloomPass: UnrealBloomPass | null = null;
   private adaptPass: EyeAdaptationPass | null = null;
   private smaaPass: SMAAPass | null = null;
@@ -1354,17 +1386,19 @@ export class HideoutEngine {
   private softAdaptExposureMult = 1.0;
   private textures: TextureLibrary;
   private hideoutPhysics: BunkerPhysics;
-  private factoryPhysics: BunkerPhysics;
+  private factoryPhysics: BunkerPhysics | null = null;
   private physics: BunkerPhysics;
   private built: BuiltHideout;
-  private factory: BuiltFactoryMap;
-  private factoryAI!: FactoryAIManager;
+  private factory: BuiltFactoryMap | null = null;
+  private factoryAI: FactoryAIManager | null = null;
+  private factoryLoadPromise: Promise<void> | null = null;
+  private impactHandler: NonNullable<BunkerPhysics['onImpact']> | null = null;
   private activeMap: MapId = 'hideout';
   private lastFactorySpawn: FactorySpawnId = 'forklifts';
   private playerHp = 100;
   private damageFlash = 0;
   private hideoutRagdoll!: HumanoidRagdoll;
-  private factoryRagdoll!: HumanoidRagdoll;
+  private factoryRagdoll: HumanoidRagdoll | null = null;
   private audio: BunkerAudio;
   private callbacks: EngineCallbacks;
 
@@ -1542,6 +1576,9 @@ export class HideoutEngine {
   private pointerDownX = 0;
   private pointerDownY = 0;
   private pointerDownButton = -1;
+  private sessionActive = false;
+  private ctrlHintShown = false;
+  private shotBloom = 0;
 
   // Muzzle flash, smoking barrel, tracers, shell casings, sparks & bullet decals
   private muzzleFlash: THREE.Group;
@@ -1628,6 +1665,8 @@ export class HideoutEngine {
     const h = Math.max(1, container.clientHeight);
     this.renderer.setSize(w, h);
     this.renderer.setPixelRatio(this.computePixelRatio());
+    this.renderer.domElement.tabIndex = -1;
+    this.renderer.domElement.style.outline = 'none';
     container.appendChild(this.renderer.domElement);
 
     // Deep unlit cellar void so real window & lamp fixtures drive 100% of illumination
@@ -1635,7 +1674,7 @@ export class HideoutEngine {
     this.scene.background = new THREE.Color(0x06080a);
     this.scene.fog = new THREE.FogExp2(0x090b0d, 0.02);
 
-    this.camera = new THREE.PerspectiveCamera(this.graphics.fov, w / h, 0.08, 60);
+    this.camera = new THREE.PerspectiveCamera(this.graphics.fov, w / h, 0.08, 160);
     this.camera.rotation.order = 'YXZ';
 
     // Physically-matched colored Bunker GI probe (replaces sterile white RoomEnvironment!)
@@ -1748,13 +1787,12 @@ export class HideoutEngine {
     this.scene.add(this.trueBody.root);
     this.prevYaw = this.yaw;
 
-    // Textures, isolated physics worlds (Hideout + Tarkov Factory), ragdolls, audio & geometry
-    this.textures = createTextureLibrary(this.renderer);
+    // Textures, Hideout physics world, ragdoll, audio & geometry (Factory is lazily built on entry)
+    const initialPack = this.graphics.texturePack ?? 'modernarch';
+    this.textures = createTextureLibrary(this.renderer, initialPack);
     this.hideoutPhysics = new BunkerPhysics('hideout');
-    this.factoryPhysics = new BunkerPhysics('factory');
     this.physics = this.hideoutPhysics;
     this.hideoutPhysics.setDebugVisible(Boolean(this.graphics.showColliders));
-    this.factoryPhysics.setDebugVisible(false);
     this.hideoutRagdoll = new HumanoidRagdoll(
       this.hideoutPhysics.world,
       this.hideoutPhysics.getRagdollMaterial(),
@@ -1762,22 +1800,12 @@ export class HideoutEngine {
       GROUP_DEFAULT,
       'hideout',
     );
-    this.factoryRagdoll = new HumanoidRagdoll(
-      this.factoryPhysics.world,
-      this.factoryPhysics.getRagdollMaterial(),
-      this.factoryPhysics.bounds,
-      GROUP_DEFAULT,
-      'factory',
-    );
     this.ragdoll = this.hideoutRagdoll;
     this.hideoutRagdoll.setDebugVisible(Boolean(this.graphics.showColliders));
-    this.factoryRagdoll.setDebugVisible(false);
     this.scene.add(this.hideoutRagdoll.debugGroup);
-    this.scene.add(this.factoryRagdoll.debugGroup);
-    this.scene.add(this.factoryPhysics.debugGroup);
     this.audio = new BunkerAudio();
     this.audio.setSettings(this.graphics.audioEnabled, this.graphics.masterVolume);
-    const impactHandler = (sound: Parameters<NonNullable<BunkerPhysics['onImpact']>>[0], speed: number, pos?: { x: number; y: number; z: number }) => {
+    this.impactHandler = (sound: Parameters<NonNullable<BunkerPhysics['onImpact']>>[0], speed: number, pos?: { x: number; y: number; z: number }) => {
       this.audio.playImpact(sound, speed);
       if (pos && speed > 1.2) {
         const strength = Math.min(1.0, (speed - 1.1) / 5.2);
@@ -1805,20 +1833,10 @@ export class HideoutEngine {
         );
       }
     };
-    this.hideoutPhysics.onImpact = impactHandler;
-    this.factoryPhysics.onImpact = impactHandler;
+    this.hideoutPhysics.onImpact = this.impactHandler;
 
     this.built = buildHideoutScene(this.textures, this.hideoutPhysics);
     this.scene.add(this.built.root);
-    this.factory = buildFactoryMap(this.textures, this.factoryPhysics, this.isSoftwareGl, this.renderer);
-    this.factory.root.visible = false;
-    this.scene.add(this.factory.root);
-    const initialPack = this.graphics.texturePack ?? 'modernarch';
-    this.textures.setTexturePack(initialPack);
-    this.factory.setTexturePack(initialPack);
-    this.factoryAI = new FactoryAIManager(this.factoryPhysics, this.isSoftwareGl);
-    this.factoryAI.root.visible = false;
-    this.scene.add(this.factoryAI.root);
     this.camera.add(this.built.atmosphere.flashlightCone);
     this.built.applyStationLevels(this.levels, initialStash);
     this.built.dustPoints.visible = this.graphics.dustEnabled;
@@ -1844,21 +1862,31 @@ export class HideoutEngine {
           this.trueBody.root,
           this.muzzleFlash,
           this.built.atmosphere.flashlightCone,
+          this.built.exterior.root,
           this.hideoutPhysics.debugGroup,
-          this.factoryPhysics.debugGroup,
           this.hideoutRagdoll.debugGroup,
-          this.factoryRagdoll.debugGroup,
         ],
         [this.weaponRoot, this.trueBody.root],
       );
       this.ssaoPass.aoEnabled = this.graphics.ssaoEnabled ?? true;
+      this.ssaoPass.needsDepthOnly = true;
       this.composer.addPass(this.ssaoPass);
-      this.bloomPass = new UnrealBloomPass(new THREE.Vector2(w, h), 0.24, 0.56, 0.96);
-      this.bloomPass.enabled = this.graphics.bloomEnabled;
-      this.composer.addPass(this.bloomPass);
+      // Real shadow-mapped raymarched volumetric god-rays (stops physically behind bars, shelves, crates, pillars & walls!)
+      this.volumetricPass = new VolumetricLightPass(
+        this.camera,
+        this.ssaoPass.depthTexture,
+        this.built.daylightWindows,
+        w,
+        h,
+      );
+      this.composer.addPass(this.volumetricPass);
+      // Adapt camera exposure on true linear HDR scene BEFORE bloom so bright sunlight never explodes into whiteout halos
       this.adaptPass = new EyeAdaptationPass();
       this.adaptPass.adaptEnabled = this.graphics.eyeAdaptation ?? true;
       this.composer.addPass(this.adaptPass);
+      this.bloomPass = new UnrealBloomPass(new THREE.Vector2(w, h), 0.14, 0.36, 1.18);
+      this.bloomPass.enabled = this.graphics.bloomEnabled;
+      this.composer.addPass(this.bloomPass);
       // SMAAPass operates in linear-srgb and must execute before OutputPass
       this.smaaPass = new SMAAPass();
       this.smaaPass.enabled = aaMode === 'smaa_msaa' || aaMode === 'smaa';
@@ -1884,7 +1912,6 @@ export class HideoutEngine {
       this.composer.addPass(this.fxaaPass);
       this.composer.setPixelRatio(pr);
       this.composer.setSize(w, h);
-      this.renderer.compile(this.scene, this.camera);
     }
 
     this.bindEvents();
@@ -1943,9 +1970,14 @@ export class HideoutEngine {
 
   public setInputBlocked(blocked: boolean): void {
     this.inputBlocked = blocked;
-    if (blocked) {
+    if (!blocked) {
+      this.sessionActive = true;
+    } else {
       this.keys.clear();
+      this.isFiring = false;
+      this.isAiming = false;
       this.isDraggingLook = false;
+      this.pointerDownButton = -1;
       this.exitPointerLock();
     }
   }
@@ -1981,7 +2013,7 @@ export class HideoutEngine {
     this.audio.setSettings(next.audioEnabled, next.masterVolume);
     const desiredPack = next.texturePack ?? 'modernarch';
     this.textures.setTexturePack(desiredPack);
-    this.factory.setTexturePack(desiredPack);
+    this.factory?.setTexturePack(desiredPack);
 
     const w = Math.max(1, this.container.clientWidth);
     const h = Math.max(1, this.container.clientHeight);
@@ -2484,7 +2516,70 @@ export class HideoutEngine {
     this.physics.resetProps();
   }
 
+  private async ensureFactoryBuilt(): Promise<void> {
+    if (this.factory && this.factoryPhysics && this.factoryRagdoll && this.factoryAI) return;
+    if (this.factoryLoadPromise) {
+      await this.factoryLoadPromise;
+      return;
+    }
+    this.callbacks.onToast?.('Factory betöltése...');
+    this.factoryLoadPromise = (async () => {
+      const [{ buildFactoryMap }, { FactoryAIManager }] = await Promise.all([
+        import('./factoryMap'),
+        import('./factoryAI'),
+      ]);
+      if (this.disposed) return;
+      const pack = this.graphics.texturePack ?? 'modernarch';
+      this.factoryPhysics = new BunkerPhysics('factory');
+      this.factoryPhysics.setDebugVisible(false);
+      this.factoryPhysics.onImpact = this.impactHandler ?? undefined;
+      this.factoryRagdoll = new HumanoidRagdoll(
+        this.factoryPhysics.world,
+        this.factoryPhysics.getRagdollMaterial(),
+        this.factoryPhysics.bounds,
+        GROUP_DEFAULT,
+        'factory',
+      );
+      this.factoryRagdoll.setDebugVisible(false);
+      this.scene.add(this.factoryRagdoll.debugGroup);
+      this.scene.add(this.factoryPhysics.debugGroup);
+      this.ssaoPass?.addSkipRoot(this.factoryPhysics.debugGroup);
+      this.ssaoPass?.addSkipRoot(this.factoryRagdoll.debugGroup);
+
+      this.factory = buildFactoryMap(
+        this.textures,
+        this.factoryPhysics,
+        this.isSoftwareGl,
+        this.renderer,
+        pack,
+      );
+      this.factory.root.visible = false;
+      this.scene.add(this.factory.root);
+
+      this.factoryAI = new FactoryAIManager(this.factoryPhysics, this.isSoftwareGl);
+      this.factoryAI.root.visible = false;
+      this.scene.add(this.factoryAI.root);
+    })();
+    try {
+      await this.factoryLoadPromise;
+    } finally {
+      this.factoryLoadPromise = null;
+    }
+  }
+
   public travelToFactory(spawnId: FactorySpawnId = 'forklifts'): void {
+    if (!this.factory || !this.factoryAI || !this.factoryPhysics || !this.factoryRagdoll) {
+      void this.ensureFactoryBuilt().then(() => {
+        if (!this.disposed && this.factory && this.factoryAI && this.factoryPhysics && this.factoryRagdoll) {
+          this.travelToFactory(spawnId);
+        }
+      });
+      return;
+    }
+    const factory = this.factory;
+    const factoryAI = this.factoryAI;
+    const factoryPhysics = this.factoryPhysics;
+    const factoryRagdoll = this.factoryRagdoll;
     const sp = FACTORY_SPAWNS.find((s) => s.id === spawnId) ?? FACTORY_SPAWNS[0];
     if (this.heldProp) {
       this.physics.setPropHeld(this.heldProp, false);
@@ -2495,16 +2590,16 @@ export class HideoutEngine {
     this.playerHp = 100;
     this.damageFlash = 0;
     this.built.root.visible = false;
-    this.factory.root.visible = true;
-    this.factoryAI.root.visible = true;
-    this.factoryAI.resetAll();
-    this.physics = this.factoryPhysics;
-    this.ragdoll = this.factoryRagdoll;
+    factory.root.visible = true;
+    factoryAI.root.visible = true;
+    factoryAI.resetAll();
+    this.physics = factoryPhysics;
+    this.ragdoll = factoryRagdoll;
     const showDbg = Boolean(this.graphics.showColliders);
     this.hideoutPhysics.setDebugVisible(false);
     this.hideoutRagdoll.setDebugVisible(false);
-    this.factoryPhysics.setDebugVisible(showDbg);
-    this.factoryRagdoll.setDebugVisible(showDbg);
+    factoryPhysics.setDebugVisible(showDbg);
+    factoryRagdoll.setDebugVisible(showDbg);
     this.camera.far = 160;
     this.camera.updateProjectionMatrix();
     const fog = this.scene.fog as THREE.FogExp2;
@@ -2559,15 +2654,17 @@ export class HideoutEngine {
     this.activeMap = 'hideout';
     this.playerHp = 100;
     this.damageFlash = 0;
-    this.factory.root.visible = false;
-    this.factoryAI.root.visible = false;
-    this.factoryAI.deactivateRagdolls();
+    this.factory && (this.factory.root.visible = false);
+    if (this.factoryAI) {
+      this.factoryAI.root.visible = false;
+      this.factoryAI.deactivateRagdolls();
+    }
     this.built.root.visible = true;
     this.physics = this.hideoutPhysics;
     this.ragdoll = this.hideoutRagdoll;
     const showDbg = Boolean(this.graphics.showColliders);
-    this.factoryPhysics.setDebugVisible(false);
-    this.factoryRagdoll.setDebugVisible(false);
+    this.factoryPhysics?.setDebugVisible(false);
+    this.factoryRagdoll?.setDebugVisible(false);
     this.hideoutPhysics.setDebugVisible(showDbg);
     this.hideoutRagdoll.setDebugVisible(showDbg);
     this.camera.far = 60;
@@ -2608,7 +2705,7 @@ export class HideoutEngine {
   }
 
   private getCurrentZoneName(): string {
-    if (this.activeMap === 'factory') {
+    if (this.activeMap === 'factory' && this.factory) {
       return this.factory.zoneNameAt(this.playerPos);
     }
     const x = this.playerPos.x;
@@ -2624,33 +2721,87 @@ export class HideoutEngine {
     return 'Központi pincecsarnok';
   }
 
+  private static readonly BLOCKED_BROWSER_CODES = new Set([
+    'Tab',
+    'Backspace',
+    'Space',
+    'ArrowUp',
+    'ArrowDown',
+    'ArrowLeft',
+    'ArrowRight',
+    'Home',
+    'End',
+    'PageUp',
+    'PageDown',
+    'AltLeft',
+    'AltRight',
+    'ControlLeft',
+    'ControlRight',
+    'MetaLeft',
+    'MetaRight',
+    'ContextMenu',
+    'Slash',
+    'Quote',
+    'F1',
+    'F2',
+    'F3',
+    'F4',
+    'F5',
+    'F6',
+    'F7',
+    'F8',
+    'F9',
+    'F10',
+    'F11',
+    'F12',
+  ]);
+
   private onKeyDown = (e: KeyboardEvent) => {
-    if (e.code === 'Tab' || e.code === 'KeyI') {
+    const hasModifier = e.ctrlKey || e.metaKey || e.altKey;
+
+    if (e.code === 'Tab') {
       e.preventDefault();
-      this.callbacks.onShortcutToggle('stash');
+      if (!e.repeat && !hasModifier) {
+        this.callbacks.onShortcutToggle('stash');
+      }
       return;
     }
-    if (e.code === 'KeyB') {
-      this.callbacks.onShortcutToggle('upgrades');
-      return;
+
+    if (!hasModifier && !e.repeat) {
+      if (e.code === 'KeyI') {
+        this.callbacks.onShortcutToggle('stash');
+        return;
+      }
+      if (e.code === 'KeyB') {
+        this.callbacks.onShortcutToggle('upgrades');
+        return;
+      }
+      if (e.code === 'KeyO') {
+        this.callbacks.onShortcutToggle('graphics');
+        return;
+      }
+      if (e.code === 'KeyH') {
+        this.callbacks.onShortcutToggle('help');
+        return;
+      }
+      if (e.code === 'KeyN') {
+        this.callbacks.onShortcutToggle('time');
+        return;
+      }
+      if (e.code === 'KeyM') {
+        this.callbacks.onShortcutToggle('factory_map');
+        return;
+      }
     }
-    if (e.code === 'KeyO') {
-      this.callbacks.onShortcutToggle('graphics');
-      return;
-    }
-    if (e.code === 'KeyH') {
-      this.callbacks.onShortcutToggle('help');
-      return;
-    }
-    if (e.code === 'KeyN') {
-      this.callbacks.onShortcutToggle('time');
-      return;
-    }
-    if (e.code === 'KeyM') {
-      this.callbacks.onShortcutToggle('factory_map');
-      return;
-    }
+
     if (this.inputBlocked) return;
+
+    // Block browser shortcuts & navigation keys during active gameplay (do NOT return early
+    // because Left Ctrl is bound to crouch/slide, so Ctrl+W/A/S/D/R/F/etc. must still play!).
+    if (hasModifier || HideoutEngine.BLOCKED_BROWSER_CODES.has(e.code)) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
 
     this.keys.add(e.code);
     if (this.ragdollState !== 'standing') {
@@ -2673,22 +2824,23 @@ export class HideoutEngine {
     } else if (e.code === 'KeyR') {
       this.startReload();
     } else if (e.code === 'KeyZ') {
-      this.toggleBipod();
+      if (!e.repeat) this.toggleBipod();
     } else if (e.code === 'KeyV' && this.equippedWeapon && WEAPON_SPECS[this.equippedWeapon].canToggleAuto) {
+      if (e.repeat) return;
       const next: FireMode = this.fireModeByWeapon[this.equippedWeapon] === 'auto' ? 'semi' : 'auto';
       this.fireModeByWeapon[this.equippedWeapon] = next;
       this.audio.playClick();
       this.callbacks.onToast?.(`Tűzmód: ${next === 'auto' ? 'Sorozat' : 'Egyes lövés'}`);
     } else if (e.code === 'KeyT' && this.built.shootingRange.isInsideRange(this.playerPos)) {
-      this.cycleRangeDistance();
+      if (!e.repeat) this.cycleRangeDistance();
     } else if (e.code === 'KeyY' && this.built.shootingRange.isInsideRange(this.playerPos)) {
-      this.resetRange();
+      if (!e.repeat) this.resetRange();
     } else if (e.code === 'KeyF') {
-      this.toggleFlashlight();
+      if (!e.repeat) this.toggleFlashlight();
     } else if (e.code === 'KeyX') {
-      this.toggleDominantHand();
+      if (!e.repeat) this.toggleDominantHand();
     } else if (e.code === 'KeyK') {
-      this.toggleColliderDebug();
+      if (!e.repeat) this.toggleColliderDebug();
     } else if (e.code === 'BracketLeft' || e.code === 'BracketRight') {
       const delta = e.code === 'BracketRight' ? 1.0 : -1.0;
       this.timeHour = ((this.timeHour + delta) % 24 + 24) % 24;
@@ -2696,8 +2848,16 @@ export class HideoutEngine {
       evaluateTimeOfDay(this.timeHour, this.todState);
       this.callbacks.onTimeChange?.(this.timeHour);
       this.callbacks.onToast?.(`Napszak: ${this.todState.formattedClock} · ${this.todState.label}`);
-    } else if (e.code === 'KeyC' || e.code === 'ControlLeft') {
-      if (this.parkourAction === 'vault' || this.parkourAction === 'mantle' || this.parkourAction === 'roll') {
+    } else if (e.code === 'ControlLeft') {
+      // Do not bind crouch to Ctrl — Ctrl+W closes the browser tab immediately in iframes & Firefox.
+      if (!e.repeat && !this.ctrlHintShown) {
+        this.ctrlHintShown = true;
+        this.callbacks.onToast?.('Guggolás / csúszás: C (a Ctrl+W bezárja a böngészőlapot)');
+      }
+    } else if (e.code === 'KeyC') {
+      // Ignore OS key-repeat so holding C never rapidly toggles crouch (causing violent shaking),
+      // and ignore mid-parkour/mid-slide so crouch state cannot get corrupted during transitions.
+      if (e.repeat || this.parkourAction !== 'none') {
         return;
       }
       const hSpeed = Math.hypot(this.playerVel.x, this.playerVel.z);
@@ -2713,9 +2873,11 @@ export class HideoutEngine {
           return;
         }
       }
-      if (this.bipodDeployed && this.crouching) this.bipodDeployed = false;
-      this.crouching = !this.crouching;
+      const nextCrouch = !this.crouching;
+      if (this.bipodDeployed && nextCrouch) this.bipodDeployed = false;
+      this.crouching = nextCrouch;
     } else if (e.code === 'Space') {
+      if (e.repeat) return;
       this.audio.unlock();
       // Slide-jump cancel into energetic sprint leap
       if (this.parkourAction === 'slide') {
@@ -2778,6 +2940,10 @@ export class HideoutEngine {
   };
 
   private onKeyUp = (e: KeyboardEvent) => {
+    if (!this.inputBlocked && (e.code === 'AltLeft' || e.code === 'AltRight' || e.code === 'F10' || e.code === 'ContextMenu')) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
     this.keys.delete(e.code);
   };
 
@@ -2838,46 +3004,146 @@ export class HideoutEngine {
     this.swayY = THREE.MathUtils.clamp(this.swayY + rawDy * 0.00042, -0.04, 0.04);
   };
 
-  private onPointerDown = (e: PointerEvent) => {
-    if (this.inputBlocked || this.ragdollState !== 'standing') return;
+  // Use mousedown/mouseup instead of pointerdown/pointerup: by the W3C Pointer Events spec,
+  // pressing LMB while RMB is already held only emits pointermove (with updated buttons mask),
+  // NOT pointerdown — which prevented shooting while aiming (ADS).
+  private onMouseDown = (e: MouseEvent) => {
+    if (this.inputBlocked) return;
+    this.renderer.domElement.focus({ preventScroll: true });
+    window.focus();
+    if (e.button === 0 || e.button === 1 || e.button === 2 || e.button === 3 || e.button === 4) {
+      e.preventDefault();
+    }
+    if (this.ragdollState !== 'standing') return;
     this.audio.unlock();
-    this.pointerDownButton = e.button;
-    this.pointerDownX = e.clientX;
-    this.pointerDownY = e.clientY;
-    this.pointerDownDist = 0;
 
-    if (this.heldProp && (e.button === 2 || (e.button === 0 && this.pointerLocked))) {
-      this.throwHeldProp();
+    if (e.button === 2) {
+      if (this.heldProp) {
+        this.throwHeldProp();
+        return;
+      }
+      if (this.equippedWeapon && !this.reloading) {
+        this.isAiming = true;
+      }
       return;
     }
 
-    if (e.button === 2 && this.equippedWeapon && !this.reloading) {
-      this.isAiming = true;
-      return;
-    }
+    if (e.button === 0) {
+      this.pointerDownButton = 0;
+      this.pointerDownX = e.clientX;
+      this.pointerDownY = e.clientY;
+      this.pointerDownDist = 0;
 
-    if (e.button === 0 && this.equippedWeapon && this.pointerLocked) {
-      this.isFiring = true;
-      this.tryFireShot();
-      return;
-    }
+      if (this.heldProp && this.pointerLocked) {
+        this.throwHeldProp();
+        return;
+      }
 
-    if (!this.pointerLocked && e.button === 0) {
-      this.isDraggingLook = true;
-      this.lastPointerX = e.clientX;
-      this.lastPointerY = e.clientY;
+      if (this.equippedWeapon && (this.pointerLocked || this.isAiming)) {
+        this.isFiring = true;
+        this.tryFireShot();
+        return;
+      }
+
+      if (!this.pointerLocked) {
+        this.isDraggingLook = true;
+        this.lastPointerX = e.clientX;
+        this.lastPointerY = e.clientY;
+      }
     }
   };
 
   private onContextMenu = (e: MouseEvent) => {
-    e.preventDefault();
+    if (!this.inputBlocked || e.target === this.renderer.domElement) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
   };
 
-  private onPointerUp = (e: PointerEvent) => {
+  private onAuxClick = (e: MouseEvent) => {
+    if (!this.inputBlocked || e.target === this.renderer.domElement) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  };
+
+  private onWheel = (e: WheelEvent) => {
+    if (!this.inputBlocked && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+    }
+  };
+
+  private onWindowBlur = () => {
+    this.keys.clear();
+    this.isFiring = false;
+    this.isAiming = false;
+    this.isDraggingLook = false;
+    this.pointerDownButton = -1;
+  };
+
+  private onBeforeUnload = (e: BeforeUnloadEvent) => {
+    if (this.sessionActive) {
+      e.preventDefault();
+      e.returnValue = '';
+    }
+  };
+
+  private static readonly LOCKED_KEYBOARD_CODES = [
+    'KeyA', 'KeyB', 'KeyC', 'KeyD', 'KeyE', 'KeyF', 'KeyG', 'KeyH', 'KeyI', 'KeyJ',
+    'KeyK', 'KeyL', 'KeyM', 'KeyN', 'KeyO', 'KeyP', 'KeyQ', 'KeyR', 'KeyS', 'KeyT',
+    'KeyU', 'KeyV', 'KeyW', 'KeyX', 'KeyY', 'KeyZ',
+    'Digit0', 'Digit1', 'Digit2', 'Digit3', 'Digit4',
+    'Digit5', 'Digit6', 'Digit7', 'Digit8', 'Digit9',
+    'F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F7', 'F8', 'F9', 'F10', 'F11', 'F12',
+    'Tab', 'Space', 'Backspace', 'Minus', 'Equal', 'BracketLeft', 'BracketRight',
+    'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
+    'Home', 'End', 'PageUp', 'PageDown',
+    'ControlLeft', 'ControlRight', 'AltLeft', 'AltRight', 'MetaLeft', 'MetaRight',
+    'ContextMenu',
+  ];
+
+  public async lockKeyboard(): Promise<'locked' | 'iframe' | 'unsupported' | 'denied'> {
+    const kb = (navigator as Navigator & {
+      keyboard?: {
+        lock?: (keyCodes?: string[]) => Promise<void>;
+        unlock?: () => void;
+      };
+    }).keyboard;
+    if (!kb?.lock) return 'unsupported';
+    if (!document.fullscreenElement) return 'denied';
+    try {
+      await kb.lock(HideoutEngine.LOCKED_KEYBOARD_CODES);
+      return 'locked';
+    } catch {
+      return window.self !== window.top ? 'iframe' : 'denied';
+    }
+  }
+
+  private syncKeyboardLock = () => {
+    const kb = (navigator as Navigator & {
+      keyboard?: {
+        lock?: (keyCodes?: string[]) => Promise<void>;
+        unlock?: () => void;
+      };
+    }).keyboard;
+    if (!kb) return;
+    if (document.fullscreenElement) {
+      void this.lockKeyboard();
+    } else {
+      kb.unlock?.();
+    }
+  };
+
+  private onFullscreenChange = () => {
+    this.syncKeyboardLock();
+  };
+
+  private onMouseUp = (e: MouseEvent) => {
     if (e.button === 0) {
       // Allow crisp single-click firing in drag-look mode when pointer lock is unavailable
       if (
         !this.pointerLocked &&
+        !this.isFiring &&
         this.equippedWeapon &&
         !this.heldProp &&
         this.pointerDownButton === 0 &&
@@ -2888,14 +3154,18 @@ export class HideoutEngine {
       }
       this.isFiring = false;
       this.isDraggingLook = false;
+      this.pointerDownButton = -1;
     } else if (e.button === 2) {
       this.isAiming = false;
     }
-    this.pointerDownButton = -1;
   };
 
   private onPointerLockChange = () => {
     this.pointerLocked = document.pointerLockElement === this.renderer.domElement;
+    if (this.pointerLocked) {
+      this.renderer.domElement.focus({ preventScroll: true });
+      window.focus();
+    }
     this.callbacks.onPointerLockChange(this.pointerLocked);
   };
 
@@ -3075,8 +3345,18 @@ export class HideoutEngine {
       this.rangeShots += 1;
     }
 
-    // True barrel ballistics: projectiles always leave along the physical barrel direction
-    const spread = this.isAiming ? spec.spreadAds : spec.spreadHip;
+    // True barrel ballistics: dynamic spread scales with movement, stance, bipod & sustained fire bloom
+    // so stock weapons are noticeably imperfect and future attachments can improve precision meaningfully.
+    const baseSpread = this.isAiming ? spec.spreadAds : spec.spreadHip;
+    const hSpeedNow = Math.hypot(this.playerVel.x, this.playerVel.z);
+    const moveSpreadMult = 1 + Math.min(1, hSpeedNow / 4.2) * (this.isAiming ? 0.55 : 0.35);
+    const stanceSpreadMult = spec.requiresBrace && this.bipodDeployed ? 0.36 : this.crouching ? 0.8 : 1.0;
+    const bloomAdd = this.shotBloom * (this.isAiming ? 0.018 : 0.028);
+    const spread = baseSpread * moveSpreadMult * stanceSpreadMult + bloomAdd;
+    this.shotBloom = Math.min(
+      1.0,
+      this.shotBloom + (spec.id === 'ak74m' ? 0.24 : spec.id === 'makarov' ? 0.32 : 0.55),
+    );
     const muzzleWorld = _muzzleWorld.clone();
     const barrelDir = _barrelDir.clone();
 
@@ -3125,7 +3405,7 @@ export class HideoutEngine {
 
     const propMeshes = this.physics.props.map((p) => p.mesh);
     const rangeTargets =
-      this.activeMap === 'factory' ? this.factory.shootableWalls : this.built.shootableWalls;
+      this.activeMap === 'factory' && this.factory ? this.factory.shootableWalls : this.built.shootableWalls;
 
     // Anti-wall-clipping check between receiver and muzzle
     let shotOrigin = muzzleWorld;
@@ -3139,7 +3419,7 @@ export class HideoutEngine {
       }
     }
 
-    if (this.activeMap === 'factory') {
+    if (this.activeMap === 'factory' && this.factoryAI) {
       this.factoryAI.notifyGunshot(shotOrigin);
     }
 
@@ -3167,7 +3447,7 @@ export class HideoutEngine {
       const wallHits = this.shotRaycaster.intersectObjects(rangeTargets, false);
       const propHits = this.shotRaycaster.intersectObjects(propMeshes, true);
       const enemyHits =
-        this.activeMap === 'factory'
+        this.activeMap === 'factory' && this.factoryAI
           ? this.shotRaycaster.intersectObjects(this.factoryAI.hitMeshes, false)
           : [];
 
@@ -3187,7 +3467,7 @@ export class HideoutEngine {
         .clone()
         .addScaledVector(_pelletDir, 36);
 
-      if (hitEnemyCloser && bestEnemy) {
+      if (hitEnemyCloser && bestEnemy && this.factoryAI) {
         const res = this.factoryAI.tryHitEnemy(
           bestEnemy.object,
           bestEnemy.point,
@@ -3361,10 +3641,14 @@ export class HideoutEngine {
       this.heartbeatTimer = 0.25;
     }
 
+    if (this.shotBloom > 0) {
+      this.shotBloom = Math.max(0, this.shotBloom - dt * 1.35);
+    }
+
     // Handle full-auto firing while mouse button is held
     if (
       this.isFiring &&
-      this.pointerLocked &&
+      (this.pointerLocked || this.isAiming) &&
       this.equippedWeapon &&
       !this.reloading &&
       this.fireModeByWeapon[this.equippedWeapon] === 'auto' &&
@@ -3389,7 +3673,7 @@ export class HideoutEngine {
       this.wallRaycaster.setFromCamera(new THREE.Vector2(0, 0), this.camera);
       this.wallRaycaster.far = 0.85;
       const activeWalls =
-        this.activeMap === 'factory' ? this.factory.shootableWalls : this.built.shootableWalls;
+        this.activeMap === 'factory' && this.factory ? this.factory.shootableWalls : this.built.shootableWalls;
       const wHits = this.wallRaycaster.intersectObjects(activeWalls, false);
       if (wHits[0]) {
         targetWallTuck = THREE.MathUtils.clamp((0.85 - wHits[0].distance) / 0.5, 0, 1);
@@ -3440,7 +3724,7 @@ export class HideoutEngine {
       this.aimRaycaster.setFromCamera(new THREE.Vector2(0, 0), this.camera);
       this.aimRaycaster.far = 45;
       const activeAimWalls =
-        this.activeMap === 'factory' ? this.factory.shootableWalls : this.built.shootableWalls;
+        this.activeMap === 'factory' && this.factory ? this.factory.shootableWalls : this.built.shootableWalls;
       const aimWall = this.aimRaycaster.intersectObjects(activeAimWalls, false)[0];
       const aimProp = this.aimRaycaster.intersectObjects(
         this.physics.props.map((p) => p.mesh),
@@ -3989,28 +4273,38 @@ export class HideoutEngine {
 
   private bindEvents(): void {
     const dom = this.renderer.domElement;
-    window.addEventListener('keydown', this.onKeyDown);
-    window.addEventListener('keyup', this.onKeyUp);
+    window.addEventListener('keydown', this.onKeyDown, { capture: true });
+    window.addEventListener('keyup', this.onKeyUp, { capture: true });
     window.addEventListener('mousemove', this.onMouseMove);
-    window.addEventListener('pointerup', this.onPointerUp);
+    window.addEventListener('mouseup', this.onMouseUp);
+    window.addEventListener('contextmenu', this.onContextMenu, { capture: true });
+    window.addEventListener('auxclick', this.onAuxClick, { capture: true });
+    window.addEventListener('wheel', this.onWheel, { passive: false });
+    window.addEventListener('blur', this.onWindowBlur);
+    window.addEventListener('beforeunload', this.onBeforeUnload);
     window.addEventListener('resize', this.onResize);
-    dom.addEventListener('pointerdown', this.onPointerDown);
-    dom.addEventListener('contextmenu', this.onContextMenu);
+    dom.addEventListener('mousedown', this.onMouseDown);
     dom.addEventListener('webglcontextlost', this.onContextLost);
     document.addEventListener('pointerlockchange', this.onPointerLockChange);
+    document.addEventListener('fullscreenchange', this.onFullscreenChange);
   }
 
   private unbindEvents(): void {
     const dom = this.renderer.domElement;
-    window.removeEventListener('keydown', this.onKeyDown);
-    window.removeEventListener('keyup', this.onKeyUp);
+    window.removeEventListener('keydown', this.onKeyDown, { capture: true });
+    window.removeEventListener('keyup', this.onKeyUp, { capture: true });
     window.removeEventListener('mousemove', this.onMouseMove);
-    window.removeEventListener('pointerup', this.onPointerUp);
+    window.removeEventListener('mouseup', this.onMouseUp);
+    window.removeEventListener('contextmenu', this.onContextMenu, { capture: true });
+    window.removeEventListener('auxclick', this.onAuxClick, { capture: true });
+    window.removeEventListener('wheel', this.onWheel);
+    window.removeEventListener('blur', this.onWindowBlur);
+    window.removeEventListener('beforeunload', this.onBeforeUnload);
     window.removeEventListener('resize', this.onResize);
-    dom.removeEventListener('pointerdown', this.onPointerDown);
-    dom.removeEventListener('contextmenu', this.onContextMenu);
+    dom.removeEventListener('mousedown', this.onMouseDown);
     dom.removeEventListener('webglcontextlost', this.onContextLost);
     document.removeEventListener('pointerlockchange', this.onPointerLockChange);
+    document.removeEventListener('fullscreenchange', this.onFullscreenChange);
   }
 
   private updatePlayer(dt: number): void {
@@ -4413,7 +4707,11 @@ export class HideoutEngine {
     this.camDriftPhase += safeDt * (0.9 + speedFactor * 0.6 + this.stress * 0.5);
     this.camShake = Math.max(0, this.camShake - safeDt * 5.8);
     const opticsAmt = this.graphics.bodycamOptics ?? 0.85;
-    const adsDamp = this.isAiming ? (this.equippedWeapon === 'ksvk' ? 0.06 : 0.22) : 1.0;
+    const adsStanceDamp =
+      this.equippedWeapon === 'ksvk' && this.bipodDeployed ? 0.35 : this.crouching ? 0.72 : 1.0;
+    const adsDamp = this.isAiming
+      ? (this.equippedWeapon === 'ksvk' ? 0.18 : 0.42) * adsStanceDamp
+      : 1.0;
 
     // Torso acceleration/deceleration inertia (feels the officer's body weight starting & stopping!)
     const fwdX = -Math.sin(this.yaw);
@@ -4550,10 +4848,11 @@ export class HideoutEngine {
     }
     const tod = evaluateTimeOfDay(this.timeHour, this.todState);
 
-    // Apply physical solar lighting, window glass color, and beam sweep across the concrete cellar
+    // Apply physical solar lighting, subtle dusty glass tint, live 3D courtyard & beam sweep across the cellar
     this.built.windowGlassMat.color.copy(tod.skyColor);
     this.built.windowGlassMat.emissive.copy(tod.skyColor);
-    this.built.windowGlassMat.emissiveIntensity = tod.windowEmissiveIntensity;
+    this.built.windowGlassMat.emissiveIntensity = Math.min(0.14, tod.windowEmissiveIntensity * 0.075);
+    this.built.exterior.update(tod, t);
     for (let i = 0; i < this.built.daylightWindows.length; i++) {
       const w = this.built.daylightWindows[i];
       w.spot.color.copy(tod.spotColor);
@@ -4644,13 +4943,20 @@ export class HideoutEngine {
       sunOffsetX: tod.sunOffsetX,
       sunReachZ: tod.sunReachZ,
     });
+    if (this.volumetricPass) {
+      const hazeFactor = ventLvl === 1 ? 1.15 : ventLvl === 2 ? 0.78 : 0.48;
+      this.volumetricPass.volEnabled = this.activeMap === 'hideout';
+      this.volumetricPass.time = t;
+      this.volumetricPass.haze = hazeFactor;
+      this.volumetricPass.intensityScale = tod.shaftOpacityScale;
+    }
 
     // Ambient bunker audio + shooting range animations
     const genDist = this.playerPos.distanceTo(this.built.stations.generator.focusPoint);
     this.audio.updateAmbience(dt, genLvl, ventLvl, genDist);
     this.built.shootingRange.update(dt, t, genLvl, this.levels.range ?? 1);
     this.built.parkourCourse.update(dt, t, genLvl);
-    if (this.activeMap === 'factory') {
+    if (this.activeMap === 'factory' && this.factory && this.factoryAI) {
       this.factory.setDaylight(
         tod.skyColor,
         tod.windowEmissiveIntensity,
@@ -4739,7 +5045,7 @@ export class HideoutEngine {
 
     // Check active map interactables first (Hideout stations OR Factory extraction gates)
     const activeInteractables =
-      this.activeMap === 'factory' ? this.factory.interactables : this.built.interactables;
+      this.activeMap === 'factory' && this.factory ? this.factory.interactables : this.built.interactables;
     const stationHits = this.raycaster.intersectObjects(activeInteractables, false);
     const propMeshes = this.physics.props.map((p) => p.mesh);
     const propHits = this.raycaster.intersectObjects(propMeshes, true);
@@ -4876,11 +5182,14 @@ export class HideoutEngine {
     if (this.adaptPass) {
       this.adaptPass.dt = dt;
     } else if (this.graphics.eyeAdaptation ?? true) {
-      // Lightweight fallback eye adaptation on software WebGL (directional brightness heuristic)
+      // Lightweight fallback eye adaptation on software WebGL (daylight + directional heuristic)
       this.camera.getWorldDirection(_camDir);
-      const lookWestWin = Math.max(0, -_camDir.x) * 0.55;
+      const lookDayWin = Math.max(0, -_camDir.x) * 0.45 + Math.max(0, -_camDir.z) * 0.45;
+      const win0 = this.built.daylightWindows[0];
+      const liveScale = win0 ? win0.spot.intensity / Math.max(1, win0.baseSpotIntensity) : 1.0;
+      const daylightLoad = THREE.MathUtils.clamp((liveScale - 0.35) * 0.55, 0, 0.65);
       const rangeDark = this.playerPos.x > 11.5 ? -0.35 : 0;
-      const targetMult = THREE.MathUtils.clamp(1.05 - lookWestWin * 0.55 - rangeDark * 0.85, 0.58, 1.65);
+      const targetMult = THREE.MathUtils.clamp(1.02 - lookDayWin * 0.45 - daylightLoad * 0.5 - rangeDark * 0.85, 0.38, 1.65);
       const speed = targetMult < this.softAdaptExposureMult ? 3.2 : 1.0;
       this.softAdaptExposureMult = THREE.MathUtils.lerp(
         this.softAdaptExposureMult,
@@ -4928,10 +5237,10 @@ export class HideoutEngine {
         };
         for (const win of this.built.daylightWindows) {
           // Project window group center right on the glass pane (not 0.56m in front on the dark iron mullion!)
-          if (win.spot.intensity > 1.0) pushSource(win.spot.parent ?? win.spot, 0.0, 1.0, 2.0);
+          if (win.spot.intensity > 1.0) pushSource(win.spot.parent ?? win.spot, 0.0, 0.62, 2.0);
         }
         for (const lamp of this.built.lampLights) {
-          if (lamp.light.intensity > 2.0) pushSource(lamp.light, 1.0, 0.82, 0.0);
+          if (lamp.light.intensity > 2.0) pushSource(lamp.light, 1.0, 0.55, 0.0);
         }
         candidates.sort((a, b) => b.score - a.score);
         const count = Math.min(6, candidates.length);
@@ -4997,9 +5306,9 @@ export class HideoutEngine {
               }
             : undefined,
         playerHp: this.activeMap === 'factory' ? this.playerHp : undefined,
-        enemyAlive: this.activeMap === 'factory' ? this.factoryAI.getAliveCount() : undefined,
-        enemyTotal: this.activeMap === 'factory' ? this.factoryAI.getTotalCount() : undefined,
-        enemyKills: this.activeMap === 'factory' ? this.factoryAI.kills : undefined,
+        enemyAlive: this.activeMap === 'factory' ? this.factoryAI?.getAliveCount() : undefined,
+        enemyTotal: this.activeMap === 'factory' ? this.factoryAI?.getTotalCount() : undefined,
+        enemyKills: this.activeMap === 'factory' ? this.factoryAI?.kills : undefined,
         damageFlash: this.activeMap === 'factory' ? this.damageFlash : 0,
       });
     }
@@ -5018,20 +5327,21 @@ export class HideoutEngine {
     this.unbindEvents();
     this.audio.dispose();
     this.hideoutRagdoll.dispose();
-    this.factoryRagdoll.dispose();
+    this.factoryRagdoll?.dispose();
     this.hideoutPhysics.dispose();
-    this.factoryPhysics.dispose();
+    this.factoryPhysics?.dispose();
     for (const id of WEAPON_ORDER) this.weaponViews[id].dispose();
     this.trueBody.dispose();
     this.sparkGeo.dispose();
     this.shellGeo.dispose();
     this.decalGeo.dispose();
     this.decalMat.dispose();
-    this.factoryAI.dispose();
-    this.factory.dispose();
+    this.factoryAI?.dispose();
+    this.factory?.dispose();
     this.built.dispose();
     this.textures.dispose();
     this.ssaoPass?.dispose();
+    this.volumetricPass?.dispose();
     this.adaptPass?.dispose();
     this.smaaPass?.dispose();
     this.fxaaPass?.dispose();

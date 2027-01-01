@@ -9,6 +9,8 @@ import {
   DoorOpen,
   Flashlight,
   Footprints,
+  Maximize2,
+  Minimize2,
   Sliders,
   Wrench,
 } from 'lucide-react';
@@ -150,8 +152,14 @@ export default function App() {
           openPanelRef.current(which);
         }
       },
-      onPointerLockChange: () => {
-        // telemetry catches pointer lock state cleanly
+      onPointerLockChange: (locked) => {
+        if (locked) {
+          if (panelRef.current !== 'none') {
+            engineRef.current?.exitPointerLock();
+          } else {
+            engineRef.current?.setInputBlocked(false);
+          }
+        }
       },
       onHitMarker: (isMetal) => {
         setHitMarker(isMetal ? 'metal' : 'paper');
@@ -196,6 +204,37 @@ export default function App() {
     setPanel('none');
     engineRef.current?.setInputBlocked(false);
     engineRef.current?.requestPointerLock();
+  };
+
+  const [isFullscreen, setIsFullscreen] = useState(false);
+
+  useEffect(() => {
+    const onFs = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener('fullscreenchange', onFs);
+    return () => document.removeEventListener('fullscreenchange', onFs);
+  }, []);
+
+  const handleToggleFullscreen = async (e: React.MouseEvent<HTMLButtonElement>) => {
+    e.currentTarget.blur();
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+      } else {
+        await document.documentElement.requestFullscreen();
+        const lockStatus = await engineRef.current?.lockKeyboard();
+        if (lockStatus === 'locked') {
+          showToast('Teljes képernyő aktív — billentyűzár bekapcsolva (Ctrl+W tiltva).');
+        } else if (lockStatus === 'iframe') {
+          showToast('A beágyazott előnézetben a böngésző tiltja a billentyűzárat — nyisd meg külön lapon!');
+        } else if (lockStatus === 'unsupported') {
+          showToast('Teljes képernyő aktív (ez a böngésző nem támogatja a billentyűzárat).');
+        } else {
+          showToast('Teljes képernyő aktív, de a böngésző elutasította a billentyűzárat.');
+        }
+      }
+    } catch {
+      showToast('A böngésző vagy a beágyazott ablak tiltja a teljes képernyőt.');
+    }
   };
 
   const handleClosePanel = () => {
@@ -370,7 +409,8 @@ export default function App() {
       <div
         ref={mountRef}
         onClick={() => {
-          if (entered && panel === 'none' && !telemetry.pointerLocked) {
+          if (entered && panel === 'none') {
+            engineRef.current?.setInputBlocked(false);
             engineRef.current?.requestPointerLock();
           }
         }}
@@ -814,8 +854,20 @@ export default function App() {
                 <Sliders className="h-3.5 w-3.5 text-[#b5b0a4]" />
                 Grafika (O)
               </button>
+              <button
+                onClick={handleToggleFullscreen}
+                title="Teljes képernyő (Chromiumban a Ctrl+W-t is letiltja)"
+                className="flex items-center gap-1.5 border border-[#3d3f3a] bg-[#1d2021] px-3 py-1.5 text-xs font-medium text-[#e6e0d4] hover:border-[#c89d54] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                {isFullscreen ? (
+                  <Minimize2 className="h-3.5 w-3.5 text-[#c89d54]" />
+                ) : (
+                  <Maximize2 className="h-3.5 w-3.5 text-[#b5b0a4]" />
+                )}
+                {isFullscreen ? 'Kilépés' : 'Teljes képernyő'}
+              </button>
               <span className="hidden pl-2 text-[11px] text-[#8d897f] xl:inline whitespace-nowrap">
-                WASD · 1-4 Fegyver · Z Villa · X Váll · R Töltés
+                WASD · C Guggolás · 1-4 Fegyver · R Töltés
               </span>
             </div>
           )}

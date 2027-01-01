@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { loadModernArchImage } from './textures';
 
 export interface FactoryTextureSet {
   dadoWallMap: THREE.CanvasTexture;
@@ -53,15 +54,56 @@ function cfgTex(
   return tex;
 }
 
-export function createFactoryTextures(renderer: THREE.WebGLRenderer): FactoryTextureSet {
-  const maxAniso = Math.min(8, renderer.capabilities.getMaxAnisotropy());
-  const disposables: THREE.Texture[] = [];
-  const track = <T extends THREE.Texture>(t: T): T => {
-    disposables.push(t);
-    return t;
-  };
+function makeSolidCanvas(hex: string, size = 512): HTMLCanvasElement {
+  const c = document.createElement('canvas');
+  c.width = size;
+  c.height = size;
+  const ctx = c.getContext('2d')!;
+  ctx.fillStyle = hex;
+  ctx.fillRect(0, 0, size, size);
+  return c;
+}
 
-  // 1. Iconic Soviet Factory Dado Wall (peeling blue-green lower band + weathered plaster upper half)
+function buildNormalCanvasFromBump(bumpCanvas: HTMLCanvasElement | null, strength = 2.6): HTMLCanvasElement {
+  const c = document.createElement('canvas');
+  if (!bumpCanvas) {
+    c.width = 4;
+    c.height = 4;
+    const ctx = c.getContext('2d')!;
+    ctx.fillStyle = '#8080ff';
+    ctx.fillRect(0, 0, 4, 4);
+    return c;
+  }
+  const w = bumpCanvas.width;
+  const h = bumpCanvas.height;
+  c.width = w;
+  c.height = h;
+  const srcData = bumpCanvas.getContext('2d')!.getImageData(0, 0, w, h).data;
+  const ctx = c.getContext('2d')!;
+  const out = ctx.createImageData(w, h);
+  const d = out.data;
+  const sample = (x: number, y: number) =>
+    srcData[((((y % h) + h) % h) * w + (((x % w) + w) % w)) * 4] / 255;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const dx = (sample(x + 1, y) - sample(x - 1, y)) * strength;
+      const dy = (sample(x, y + 1) - sample(x, y - 1)) * strength;
+      const nx = -dx;
+      const ny = dy;
+      const inv = 1 / Math.sqrt(nx * nx + ny * ny + 1);
+      const p = (y * w + x) * 4;
+      d[p] = Math.max(0, Math.min(255, ((nx * inv * 0.5 + 0.5) * 255) | 0));
+      d[p + 1] = Math.max(0, Math.min(255, ((ny * inv * 0.5 + 0.5) * 255) | 0));
+      d[p + 2] = Math.max(0, Math.min(255, ((inv * 0.5 + 0.5) * 255) | 0));
+      d[p + 3] = 255;
+    }
+  }
+  ctx.putImageData(out, 0, 0);
+  return c;
+}
+
+function buildProceduralFactoryCanvases() {
+  // 1. Iconic Soviet Factory Dado Wall
   const dadoC = document.createElement('canvas');
   dadoC.width = 512;
   dadoC.height = 512;
@@ -71,22 +113,16 @@ export function createFactoryTextures(renderer: THREE.WebGLRenderer): FactoryTex
   dadoB.height = 512;
   const dbCtx = dadoB.getContext('2d')!;
   const rDado = makeRng(1601);
-
-  // Upper grey-beige raw concrete/plaster
   dCtx.fillStyle = '#8b877d';
   dCtx.fillRect(0, 0, 512, 290);
   dbCtx.fillStyle = '#888888';
   dbCtx.fillRect(0, 0, 512, 512);
-  // Lower Soviet industrial blue-green/olive paint dado
   dCtx.fillStyle = '#3b574f';
   dCtx.fillRect(0, 290, 512, 222);
-  // Dark painted trim stripe at dado line
   dCtx.fillStyle = '#252c29';
   dCtx.fillRect(0, 286, 512, 9);
   dCtx.fillStyle = '#1f2320';
   dCtx.fillRect(0, 488, 512, 24);
-
-  // Peeling patches, damp vertical streaks, plaster chips
   for (let i = 0; i < 420; i++) {
     const x = rDado() * 512;
     const y = rDado() * 512;
@@ -97,7 +133,6 @@ export function createFactoryTextures(renderer: THREE.WebGLRenderer): FactoryTex
       dCtx.fillStyle = `rgba(${shade}, ${shade - 4}, ${shade - 12}, 0.22)`;
       dCtx.fillRect(x, y, w, h);
     } else if (rDado() < 0.28) {
-      // Exposed chipped concrete showing through peeling green paint
       dCtx.fillStyle = 'rgba(130, 126, 114, 0.55)';
       dCtx.fillRect(x, y, w * 0.7, h * 0.45);
       dbCtx.fillStyle = 'rgba(40,40,40,0.6)';
@@ -107,7 +142,6 @@ export function createFactoryTextures(renderer: THREE.WebGLRenderer): FactoryTex
       dCtx.fillRect(x, y, w, h);
     }
   }
-  // Vertical water drip stains
   for (let i = 0; i < 42; i++) {
     const x = rDado() * 512;
     const h = 90 + rDado() * 320;
@@ -117,8 +151,6 @@ export function createFactoryTextures(renderer: THREE.WebGLRenderer): FactoryTex
     dCtx.fillStyle = grad;
     dCtx.fillRect(x, 0, 3 + rDado() * 8, h);
   }
-  const dadoWallMap = track(cfgTex(dadoC, true, maxAniso, 1, 1));
-  const dadoWallBump = track(cfgTex(dadoB, false, maxAniso, 1, 1));
 
   // 2. Corrugated Shipping Container / Red Gate 3 Steel Panels
   const makeCorrugated = (base: string, dark: string, rust: string, seed: number) => {
@@ -138,16 +170,14 @@ export function createFactoryTextures(renderer: THREE.WebGLRenderer): FactoryTex
       ctx.fillStyle = grad;
       ctx.fillRect(x, 0, 32, 512);
     }
-    // Horizontal rust streaks & paint scratches
     for (let i = 0; i < 180; i++) {
       ctx.fillStyle = rng() < 0.45 ? rust : 'rgba(18,18,18,0.16)';
       ctx.fillRect(rng() * 512, rng() * 512, 4 + rng() * 22, 8 + rng() * 48);
     }
-    return track(cfgTex(c, true, maxAniso, 1, 1));
+    return c;
   };
-  const corrugatedBlue = makeCorrugated('#2e5f82', '#17344a', 'rgba(98,52,32,0.28)', 210);
-  const corrugatedRed = makeCorrugated('#8d3629', '#4a1912', 'rgba(54,28,18,0.38)', 220);
-
+  const corrBlueC = makeCorrugated('#2e5f82', '#17344a', 'rgba(98,52,32,0.28)', 210);
+  const corrRedC = makeCorrugated('#8d3629', '#4a1912', 'rgba(54,28,18,0.38)', 220);
   const corrBC = document.createElement('canvas');
   corrBC.width = 512;
   corrBC.height = 512;
@@ -161,9 +191,8 @@ export function createFactoryTextures(renderer: THREE.WebGLRenderer): FactoryTex
     cbCtx.fillStyle = grad;
     cbCtx.fillRect(x, 0, 32, 512);
   }
-  const corrugatedBump = track(cfgTex(corrBC, false, maxAniso, 1, 1));
 
-  // 3. Industrial Diamond-Plate & Steel Grate (Skybridge / Catwalks)
+  // 3. Industrial Grate
   const grC = document.createElement('canvas');
   grC.width = 256;
   grC.height = 256;
@@ -188,10 +217,8 @@ export function createFactoryTextures(renderer: THREE.WebGLRenderer): FactoryTex
       gbCtx.fillRect(x + 5, y + 5, 6, 6);
     }
   }
-  const grateMap = track(cfgTex(grC, true, maxAniso, 1, 1));
-  const grateBump = track(cfgTex(grB, false, maxAniso, 1, 1));
 
-  // 4. Grimy Soviet Ceramic Shower Tile (Office 1F Showers)
+  // 4. Shower Tile
   const stC = document.createElement('canvas');
   stC.width = 512;
   stC.height = 512;
@@ -207,8 +234,7 @@ export function createFactoryTextures(renderer: THREE.WebGLRenderer): FactoryTex
   sbCtx.fillRect(0, 0, 512, 512);
   for (let gy = 0; gy < 8; gy++) {
     for (let gx = 0; gx < 8; gx++) {
-      const missing = rTile() < 0.08;
-      if (missing) {
+      if (rTile() < 0.08) {
         sCtx.fillStyle = '#5c584e';
         sCtx.fillRect(gx * 64 + 3, gy * 64 + 3, 58, 58);
         sbCtx.fillStyle = '#404040';
@@ -226,10 +252,8 @@ export function createFactoryTextures(renderer: THREE.WebGLRenderer): FactoryTex
       }
     }
   }
-  const showerTileMap = track(cfgTex(stC, true, maxAniso, 1, 1));
-  const showerTileBump = track(cfgTex(stB, false, maxAniso, 1, 1));
 
-  // 5. Weathered Office Wooden Plank / Linoleum Floor
+  // 5. Office Wood
   const owC = document.createElement('canvas');
   owC.width = 512;
   owC.height = 512;
@@ -246,9 +270,8 @@ export function createFactoryTextures(renderer: THREE.WebGLRenderer): FactoryTex
       oCtx.fillRect(rWood() * 512, py * 64 + rWood() * 58, 40 + rWood() * 90, 2);
     }
   }
-  const officeWoodMap = track(cfgTex(owC, true, maxAniso, 1, 1));
 
-  // 6. Concrete Industrial Slab Floor with expansion joints, oil spots & tire marks
+  // 6. Concrete Floor
   const cfC = document.createElement('canvas');
   cfC.width = 512;
   cfC.height = 512;
@@ -274,14 +297,12 @@ export function createFactoryTextures(renderer: THREE.WebGLRenderer): FactoryTex
     cfbCtx.fillStyle = `rgba(${v}, ${v}, ${v}, 0.22)`;
     cfbCtx.fillRect(x, y, rad, rad * 0.7);
   }
-  // Slab expansion joints
   cfCtx.fillStyle = '#2d2d29';
   cfCtx.fillRect(0, 254, 512, 4);
   cfCtx.fillRect(254, 0, 4, 512);
   cfbCtx.fillStyle = '#181818';
   cfbCtx.fillRect(0, 254, 512, 4);
   cfbCtx.fillRect(254, 0, 4, 512);
-  // Oil & rust spills
   for (let i = 0; i < 14; i++) {
     const x = rConc() * 512;
     const y = rConc() * 512;
@@ -294,10 +315,8 @@ export function createFactoryTextures(renderer: THREE.WebGLRenderer): FactoryTex
     cfCtx.arc(x, y, rad, 0, Math.PI * 2);
     cfCtx.fill();
   }
-  const concreteFloorMap = track(cfgTex(cfC, true, maxAniso, 1, 1));
-  const concreteFloorBump = track(cfgTex(cfB, false, maxAniso, 1, 1));
 
-  // 7. Old Industrial Red/Brown Soviet Brick
+  // 7. Brick Wall
   const brC = document.createElement('canvas');
   brC.width = 512;
   brC.height = 512;
@@ -324,7 +343,6 @@ export function createFactoryTextures(renderer: THREE.WebGLRenderer): FactoryTex
       brCtx.fillStyle = `rgb(${red},${grn},${blu})`;
       brCtx.fillRect(x, y, bw - 4, bh - 4);
       if (rBr() < 0.22) {
-        // Efflorescence / soot patch
         brCtx.fillStyle = 'rgba(185,178,166,0.18)';
         brCtx.fillRect(x, y, bw - 4, bh - 4);
       }
@@ -332,8 +350,79 @@ export function createFactoryTextures(renderer: THREE.WebGLRenderer): FactoryTex
       brbCtx.fillRect(x, y, bw - 4, bh - 4);
     }
   }
-  const brickWallMap = track(cfgTex(brC, true, maxAniso, 1, 1));
-  const brickWallBump = track(cfgTex(brB, false, maxAniso, 1, 1));
+
+  return {
+    dadoC,
+    dadoB,
+    dadoN: buildNormalCanvasFromBump(dadoB, 4.8),
+    corrBlueC,
+    corrRedC,
+    corrBC,
+    corrN: buildNormalCanvasFromBump(corrBC, 5.2),
+    grC,
+    grB,
+    grN: buildNormalCanvasFromBump(grB, 5.6),
+    stC,
+    stB,
+    stN: buildNormalCanvasFromBump(stB, 4.6),
+    owC,
+    owN: buildNormalCanvasFromBump(null),
+    cfC,
+    cfB,
+    cfN: buildNormalCanvasFromBump(cfB, 4.4),
+    brC,
+    brB,
+    brN: buildNormalCanvasFromBump(brB, 5.4),
+  };
+}
+
+export function createFactoryTextures(
+  renderer: THREE.WebGLRenderer,
+  initialPack: 'modernarch' | 'procedural' = 'modernarch',
+): FactoryTextureSet {
+  const maxAniso = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+  const disposables: THREE.Texture[] = [];
+  const track = <T extends THREE.Texture>(t: T): T => {
+    disposables.push(t);
+    return t;
+  };
+
+  const useLazyProc = initialPack === 'modernarch';
+  let procCache: ReturnType<typeof buildProceduralFactoryCanvases> | null = useLazyProc
+    ? null
+    : buildProceduralFactoryCanvases();
+
+  const pickCanvas = (c: HTMLCanvasElement | undefined, fallback: string, size = 512) =>
+    c ?? makeSolidCanvas(fallback, size);
+
+  const dadoWallMap = track(cfgTex(pickCanvas(procCache?.dadoC, '#5f6f68', 512), true, maxAniso, 1, 1));
+  const dadoWallBump = track(cfgTex(pickCanvas(procCache?.dadoB, '#888888', 512), false, maxAniso, 1, 1));
+  const dadoWallNormal = track(cfgTex(pickCanvas(procCache?.dadoN, '#8080ff', 512), false, maxAniso, 1, 1));
+
+  const corrugatedBlue = track(cfgTex(pickCanvas(procCache?.corrBlueC, '#2e5f82', 512), true, maxAniso, 1, 1));
+  const corrugatedRed = track(cfgTex(pickCanvas(procCache?.corrRedC, '#8d3629', 512), true, maxAniso, 1, 1));
+  const corrugatedBump = track(cfgTex(pickCanvas(procCache?.corrBC, '#888888', 512), false, maxAniso, 1, 1));
+  const corrugatedBlueNormal = track(cfgTex(pickCanvas(procCache?.corrN, '#8080ff', 512), false, maxAniso, 1, 1));
+  const corrugatedRedNormal = track(cfgTex(pickCanvas(procCache?.corrN, '#8080ff', 512), false, maxAniso, 1, 1));
+
+  const grateMap = track(cfgTex(pickCanvas(procCache?.grC, '#363b3e', 512), true, maxAniso, 1, 1));
+  const grateBump = track(cfgTex(pickCanvas(procCache?.grB, '#888888', 512), false, maxAniso, 1, 1));
+  const grateNormal = track(cfgTex(pickCanvas(procCache?.grN, '#8080ff', 512), false, maxAniso, 1, 1));
+
+  const showerTileMap = track(cfgTex(pickCanvas(procCache?.stC, '#9aa8a0', 512), true, maxAniso, 1, 1));
+  const showerTileBump = track(cfgTex(pickCanvas(procCache?.stB, '#888888', 512), false, maxAniso, 1, 1));
+  const showerTileNormal = track(cfgTex(pickCanvas(procCache?.stN, '#8080ff', 512), false, maxAniso, 1, 1));
+
+  const officeWoodMap = track(cfgTex(pickCanvas(procCache?.owC, '#6a5138', 512), true, maxAniso, 1, 1));
+  const officeWoodNormal = track(cfgTex(pickCanvas(procCache?.owN, '#8080ff', 512), false, maxAniso, 1, 1));
+
+  const concreteFloorMap = track(cfgTex(pickCanvas(procCache?.cfC, '#706f68', 512), true, maxAniso, 1, 1));
+  const concreteFloorBump = track(cfgTex(pickCanvas(procCache?.cfB, '#888888', 512), false, maxAniso, 1, 1));
+  const concreteFloorNormal = track(cfgTex(pickCanvas(procCache?.cfN, '#8080ff', 512), false, maxAniso, 1, 1));
+
+  const brickWallMap = track(cfgTex(pickCanvas(procCache?.brC, '#6b4739', 1024), true, maxAniso, 1, 1));
+  const brickWallBump = track(cfgTex(pickCanvas(procCache?.brB, '#888888', 1024), false, maxAniso, 1, 1));
+  const brickWallNormal = track(cfgTex(pickCanvas(procCache?.brN, '#8080ff', 1024), false, maxAniso, 1, 1));
 
   const makeStencil = (
     title: string,
@@ -365,81 +454,20 @@ export function createFactoryTextures(renderer: THREE.WebGLRenderer): FactoryTex
     return track(tex);
   };
 
-  const makeNormalFromBump = (bumpTex: THREE.CanvasTexture | null, strength = 2.6) => {
-    const c = document.createElement('canvas');
-    if (!bumpTex) {
-      c.width = 256;
-      c.height = 256;
-      const ctx = c.getContext('2d')!;
-      ctx.fillStyle = '#8080ff';
-      ctx.fillRect(0, 0, 256, 256);
-      return track(cfgTex(c, false, maxAniso, 1, 1));
-    }
-    const src = bumpTex.image as HTMLCanvasElement;
-    const w = src.width;
-    const h = src.height;
-    c.width = w;
-    c.height = h;
-    const srcData = src.getContext('2d')!.getImageData(0, 0, w, h).data;
-    const ctx = c.getContext('2d')!;
-    const out = ctx.createImageData(w, h);
-    const d = out.data;
-    const sample = (x: number, y: number) =>
-      srcData[((((y % h) + h) % h) * w + (((x % w) + w) % w)) * 4] / 255;
-    for (let y = 0; y < h; y++) {
-      for (let x = 0; x < w; x++) {
-        const dx = (sample(x + 1, y) - sample(x - 1, y)) * strength;
-        const dy = (sample(x, y + 1) - sample(x, y - 1)) * strength;
-        const nx = -dx;
-        const ny = dy;
-        const inv = 1 / Math.sqrt(nx * nx + ny * ny + 1);
-        const p = (y * w + x) * 4;
-        d[p] = Math.max(0, Math.min(255, ((nx * inv * 0.5 + 0.5) * 255) | 0));
-        d[p + 1] = Math.max(0, Math.min(255, ((ny * inv * 0.5 + 0.5) * 255) | 0));
-        d[p + 2] = Math.max(0, Math.min(255, ((inv * 0.5 + 0.5) * 255) | 0));
-        d[p + 3] = 255;
-      }
-    }
-    ctx.putImageData(out, 0, 0);
-    return track(cfgTex(c, false, maxAniso, 1, 1));
-  };
-
-  const dadoWallNormal = makeNormalFromBump(dadoWallBump, 4.8);
-  const corrugatedBlueNormal = makeNormalFromBump(corrugatedBump, 5.2);
-  const corrugatedRedNormal = makeNormalFromBump(corrugatedBump, 5.2);
-  const grateNormal = makeNormalFromBump(grateBump, 5.6);
-  const showerTileNormal = makeNormalFromBump(showerTileBump, 4.6);
-  const officeWoodNormal = makeNormalFromBump(null);
-  const concreteFloorNormal = makeNormalFromBump(concreteFloorBump, 4.4);
-  const brickWallNormal = makeNormalFromBump(brickWallBump, 5.4);
-
-  const snapshot = (tex: THREE.CanvasTexture) => {
-    const src = tex.image as HTMLCanvasElement;
-    const copy = document.createElement('canvas');
-    copy.width = src.width;
-    copy.height = src.height;
-    copy.getContext('2d')!.drawImage(src, 0, 0);
-    return copy;
-  };
   const drawTo = (tex: THREE.CanvasTexture, img: CanvasImageSource) => {
     const c = tex.image as HTMLCanvasElement;
+    const imgW = img instanceof HTMLImageElement ? img.naturalWidth : img instanceof HTMLCanvasElement ? img.width : c.width;
+    const imgH = img instanceof HTMLImageElement ? img.naturalHeight : img instanceof HTMLCanvasElement ? img.height : c.height;
     const ctx = c.getContext('2d')!;
     ctx.save();
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
+    const sameSize = imgW === c.width && imgH === c.height;
+    ctx.imageSmoothingEnabled = !sameSize;
+    if (!sameSize) ctx.imageSmoothingQuality = 'medium';
     ctx.clearRect(0, 0, c.width, c.height);
     ctx.drawImage(img, 0, 0, c.width, c.height);
     ctx.restore();
     tex.needsUpdate = true;
   };
-  const loadImg = (url: string): Promise<HTMLImageElement | null> =>
-    new Promise((resolve) => {
-      const img = new Image();
-      img.decoding = 'async';
-      img.onload = () => resolve(img);
-      img.onerror = () => resolve(null);
-      img.src = url;
-    });
 
   const specs = [
     { key: 'factory_dado', map: dadoWallMap, norm: dadoWallNormal },
@@ -450,31 +478,78 @@ export function createFactoryTextures(renderer: THREE.WebGLRenderer): FactoryTex
     { key: 'factory_office_wood', map: officeWoodMap, norm: officeWoodNormal },
     { key: 'concrete_floor', map: concreteFloorMap, norm: concreteFloorNormal },
     { key: 'brick_wall', map: brickWallMap, norm: brickWallNormal },
-  ].map((s) => ({
-    ...s,
-    procMap: snapshot(s.map),
-    procNorm: snapshot(s.norm),
-  }));
+  ];
 
   const listeners = new Set<() => void>();
   const notify = () => {
     for (const cb of listeners) cb();
   };
-  let activePack: 'modernarch' | 'procedural' = 'procedural';
+
+  let activePack: 'modernarch' | 'procedural' = useLazyProc ? 'modernarch' : 'procedural';
   let reqId = 0;
   let disposed = false;
+  let loaded = false;
   let cache: Map<string, { map: HTMLImageElement | null; norm: HTMLImageElement | null }> | null = null;
 
+  const applyProcedural = () => {
+    if (!procCache) procCache = buildProceduralFactoryCanvases();
+    drawTo(dadoWallMap, procCache.dadoC);
+    drawTo(dadoWallBump, procCache.dadoB);
+    drawTo(dadoWallNormal, procCache.dadoN);
+    drawTo(corrugatedBlue, procCache.corrBlueC);
+    drawTo(corrugatedRed, procCache.corrRedC);
+    drawTo(corrugatedBump, procCache.corrBC);
+    drawTo(corrugatedBlueNormal, procCache.corrN);
+    drawTo(corrugatedRedNormal, procCache.corrN);
+    drawTo(grateMap, procCache.grC);
+    drawTo(grateBump, procCache.grB);
+    drawTo(grateNormal, procCache.grN);
+    drawTo(showerTileMap, procCache.stC);
+    drawTo(showerTileBump, procCache.stB);
+    drawTo(showerTileNormal, procCache.stN);
+    drawTo(officeWoodMap, procCache.owC);
+    drawTo(officeWoodNormal, procCache.owN);
+    drawTo(concreteFloorMap, procCache.cfC);
+    drawTo(concreteFloorBump, procCache.cfB);
+    drawTo(concreteFloorNormal, procCache.cfN);
+    drawTo(brickWallMap, procCache.brC);
+    drawTo(brickWallBump, procCache.brB);
+    drawTo(brickWallNormal, procCache.brN);
+    notify();
+  };
+
+  const loadModernArch = (myReq: number) => {
+    Promise.all(
+      specs.map(async (s) => {
+        const [map, norm] = await Promise.all([
+          loadModernArchImage(`/textures/modernarch/${s.key}_map.webp`),
+          loadModernArchImage(`/textures/modernarch/${s.key}_normal.webp`),
+        ]);
+        return { key: s.key, map, norm };
+      }),
+    ).then((results) => {
+      if (disposed) return;
+      const m = new Map<string, { map: HTMLImageElement | null; norm: HTMLImageElement | null }>();
+      for (const r of results) m.set(r.key, { map: r.map, norm: r.norm });
+      cache = m;
+      loaded = true;
+      if (myReq === reqId && activePack === 'modernarch') {
+        for (const s of specs) {
+          const hit = m.get(s.key);
+          if (hit?.map) drawTo(s.map, hit.map);
+          if (hit?.norm) drawTo(s.norm, hit.norm);
+        }
+        notify();
+      }
+    });
+  };
+
   const setTexturePack = (pack: 'modernarch' | 'procedural') => {
-    if (pack === activePack && (pack === 'procedural' || cache)) return;
+    if (pack === activePack && (pack === 'procedural' || loaded || reqId > 0)) return;
     activePack = pack;
     const myReq = ++reqId;
     if (pack === 'procedural') {
-      for (const s of specs) {
-        drawTo(s.map, s.procMap);
-        drawTo(s.norm, s.procNorm);
-      }
-      notify();
+      applyProcedural();
       return;
     }
     if (cache) {
@@ -486,29 +561,13 @@ export function createFactoryTextures(renderer: THREE.WebGLRenderer): FactoryTex
       notify();
       return;
     }
-    Promise.all(
-      specs.map(async (s) => {
-        const [map, norm] = await Promise.all([
-          loadImg(`/textures/modernarch/${s.key}_map.png`),
-          loadImg(`/textures/modernarch/${s.key}_normal.png`),
-        ]);
-        return { key: s.key, map, norm };
-      }),
-    ).then((results) => {
-      if (disposed) return;
-      const m = new Map<string, { map: HTMLImageElement | null; norm: HTMLImageElement | null }>();
-      for (const r of results) m.set(r.key, { map: r.map, norm: r.norm });
-      cache = m;
-      if (myReq === reqId && activePack === 'modernarch') {
-        for (const s of specs) {
-          const hit = m.get(s.key);
-          if (hit?.map) drawTo(s.map, hit.map);
-          if (hit?.norm) drawTo(s.norm, hit.norm);
-        }
-        notify();
-      }
-    });
+    loadModernArch(myReq);
   };
+
+  if (useLazyProc) {
+    reqId = 1;
+    loadModernArch(reqId);
+  }
 
   return {
     dadoWallMap,
