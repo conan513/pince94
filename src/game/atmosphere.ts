@@ -34,6 +34,7 @@ export interface BunkerAtmosphereUpdate {
   daylightDustColor: THREE.Color;
   sunOffsetX: number;
   sunReachZ: number;
+  sunDir?: THREE.Vector3;
 }
 
 export interface BunkerAtmosphere {
@@ -162,6 +163,8 @@ export function buildBunkerAtmosphere(
   const maxLamp = 6;
   const winPosArr: THREE.Vector3[] = [];
   const winDirArr: THREE.Vector3[] = [];
+  const winNormalArr: THREE.Vector3[] = [];
+  const winGainArr: number[] = [];
   for (let i = 0; i < maxWin; i++) {
     const w = windows[i];
     if (w) {
@@ -169,9 +172,13 @@ export function buildBunkerAtmosphere(
       const dir = new THREE.Vector3(0, -2.75, 5.4).normalize();
       dir.applyAxisAngle(new THREE.Vector3(0, 1, 0), w.rotY);
       winDirArr.push(dir);
+      winNormalArr.push(new THREE.Vector3(0, 0, -1).applyAxisAngle(new THREE.Vector3(0, 1, 0), w.rotY));
+      winGainArr.push(1.0);
     } else {
       winPosArr.push(new THREE.Vector3(0, -100, 0));
       winDirArr.push(new THREE.Vector3(0, -1, 0));
+      winNormalArr.push(new THREE.Vector3(0, 1, 0));
+      winGainArr.push(0.0);
     }
   }
   const lampPosArr: THREE.Vector3[] = [];
@@ -329,6 +336,7 @@ export function buildBunkerAtmosphere(
         uMuzzlePower: { value: 0.0 },
         uWinPos: { value: winPosArr },
         uWinDir: { value: winDirArr },
+        uWinGain: { value: winGainArr },
         uWinColor: { value: new THREE.Color(0xf0f4fa) },
         uWinPower: { value: 1.0 },
         uLampPos: { value: lampPosArr },
@@ -354,6 +362,7 @@ export function buildBunkerAtmosphere(
         uniform float uMuzzlePower;
         uniform vec3 uWinPos[4];
         uniform vec3 uWinDir[4];
+        uniform float uWinGain[4];
         uniform vec3 uWinColor;
         uniform float uWinPower;
         uniform vec3 uLampPos[6];
@@ -391,17 +400,19 @@ export function buildBunkerAtmosphere(
 
           vec3 lit = vec3(0.035, 0.038, 0.042);
 
-          // Window daylight beams cause vivid golden-silver glinting
+          // Window daylight beams cause vivid golden-silver glinting along parallel sun corridors
           for (int i = 0; i < 4; i++) {
+            float wGain = uWinGain[i];
+            if (wGain <= 0.01) continue;
             vec3 toM = wp - uWinPos[i];
             float along = dot(toM, uWinDir[i]);
-            if (along > 0.0 && along < 7.8) {
+            if (along > 0.0 && along < 8.8) {
               vec3 perp = toM - uWinDir[i] * along;
               float r = length(perp);
-              float coneR = 0.95 + along * 0.38;
-              float inBeam = smoothstep(coneR * 1.32, coneR * 0.24, r);
-              float att = exp(-along * 0.27);
-              lit += uWinColor * uWinPower * inBeam * att * twinkle;
+              float coneR = 0.96 + along * 0.06;
+              float inBeam = smoothstep(coneR * 1.28, coneR * 0.24, r);
+              float att = exp(-along * 0.22);
+              lit += uWinColor * uWinPower * wGain * inBeam * att * twinkle;
             }
           }
 
@@ -505,6 +516,7 @@ export function buildBunkerAtmosphere(
         uFlashOn: dustShaderMat.uniforms.uFlashOn,
         uWinPos: { value: winPosArr },
         uWinDir: { value: winDirArr },
+        uWinGain: { value: winGainArr },
         uLampPos: { value: lampPosArr },
         uLampCol: { value: lampColArr },
         uLampPower: { value: lampPowerArr },
@@ -520,6 +532,7 @@ export function buildBunkerAtmosphere(
         uniform float uFlashOn;
         uniform vec3 uWinPos[4];
         uniform vec3 uWinDir[4];
+        uniform float uWinGain[4];
         uniform vec3 uLampPos[6];
         uniform vec3 uLampCol[6];
         uniform float uLampPower[6];
@@ -531,12 +544,14 @@ export function buildBunkerAtmosphere(
           float tw = 0.72 + 0.28 * sin(uTime * 11.0 + aPhase * 9.0) + pow(0.5 + 0.5 * sin(uTime * 7.5 + aPhase * 13.0), 8.0) * 1.4;
           vec3 lit = vec3(0.32, 0.30, 0.27);
           for (int i = 0; i < 4; i++) {
+            float wGain = uWinGain[i];
+            if (wGain <= 0.01) continue;
             vec3 toM = wp - uWinPos[i];
             float along = dot(toM, uWinDir[i]);
-            if (along > 0.0 && along < 7.8) {
+            if (along > 0.0 && along < 8.8) {
               float r = length(toM - uWinDir[i] * along);
-              float coneR = 1.0 + along * 0.4;
-              lit += vec3(1.15, 1.18, 1.24) * smoothstep(coneR * 1.3, coneR * 0.2, r) * exp(-along * 0.28) * tw;
+              float coneR = 0.96 + along * 0.06;
+              lit += vec3(1.15, 1.18, 1.24) * wGain * smoothstep(coneR * 1.28, coneR * 0.22, r) * exp(-along * 0.22) * tw;
             }
           }
           for (int i = 0; i < 6; i++) {
@@ -773,12 +788,22 @@ export function buildBunkerAtmosphere(
     const pSpeed = Math.hypot(s.playerVel.x, s.playerVel.z);
     const dayScale = s.daylightShaftScale;
 
-    _dynTarget.set(s.sunOffsetX, -2.75, s.sunReachZ);
-    _dynDir.copy(_dynTarget).normalize();
-
-    for (let i = 0; i < beamEntries.length; i++) {
-      if (i < winDirArr.length) {
-        winDirArr[i].copy(_dynDir).applyAxisAngle(_yAxis, beamEntries[i].rotY);
+    if (s.sunDir) {
+      // One parallel ray direction for ALL windows, weighted by how directly each window faces the sun
+      _dynDir.copy(s.sunDir).negate().normalize();
+      for (let i = 0; i < maxWin; i++) {
+        winDirArr[i].copy(_dynDir);
+        const facing = THREE.MathUtils.clamp(winNormalArr[i].dot(s.sunDir), 0, 1);
+        winGainArr[i] = i < beamEntries.length ? Math.pow(facing, 0.75) : 0.0;
+      }
+    } else {
+      _dynTarget.set(s.sunOffsetX, -2.75, s.sunReachZ);
+      _dynDir.copy(_dynTarget).normalize();
+      for (let i = 0; i < beamEntries.length; i++) {
+        if (i < winDirArr.length) {
+          winDirArr[i].copy(_dynDir).applyAxisAngle(_yAxis, beamEntries[i].rotY);
+          winGainArr[i] = 1.0;
+        }
       }
     }
     for (let i = 0; i < lampConeMats.length; i++) {

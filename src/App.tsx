@@ -12,15 +12,18 @@ import {
   Maximize2,
   Minimize2,
   Sliders,
+  Users,
   Wrench,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { CoopPanel } from './components/CoopPanel';
 import { FactoryMapPanel } from './components/FactoryMapPanel';
 import { GraphicsPanel } from './components/GraphicsPanel';
 import { RaidPanel } from './components/RaidPanel';
 import { StashPanel } from './components/StashPanel';
 import { TimePanel } from './components/TimePanel';
 import { UpgradePanel } from './components/UpgradePanel';
+import { CoopClient, CoopRoomSnapshot } from './game/coopClient';
 import {
   autoSortStash,
   countItemInStash,
@@ -46,6 +49,7 @@ import {
   HideoutSaveState,
   InteractTarget,
   ItemDefId,
+  MapId,
   RaidLootResult,
   StationId,
   StashItem,
@@ -88,6 +92,10 @@ export default function App() {
   const [hitMarker, setHitMarker] = useState<'none' | 'paper' | 'metal'>('none');
   const [lastRaidResult, setLastRaidResult] = useState<RaidLootResult | null>(null);
   const [contextLost, setContextLost] = useState(false);
+  const coopClientRef = useRef<CoopClient | null>(null);
+  const [coopStatus, setCoopStatus] = useState<'disconnected' | 'connecting' | 'connected'>('disconnected');
+  const [coopRoom, setCoopRoom] = useState<CoopRoomSnapshot | null>(null);
+  const [coopSelfId, setCoopSelfId] = useState<string | null>(null);
 
   const toastTimerRef = useRef<number | null>(null);
   const hitTimerRef = useRef<number | null>(null);
@@ -177,7 +185,12 @@ export default function App() {
           },
         }));
       },
-      onFactoryExtract: (_extractId, extractLabel) => {
+      onFactoryExtract: (extractId, extractLabel) => {
+        if (extractId === 'unrecord_room2') {
+          engine.returnToHideout('Unrecord bejárat');
+          openPanelRef.current('none');
+          return;
+        }
         handleRunRaidRef.current(1);
         engine.returnToHideout(extractLabel);
         openPanelRef.current('none');
@@ -186,7 +199,40 @@ export default function App() {
     engineRef.current = engine;
     engine.setInputBlocked(true);
 
+    const coop = new CoopClient({
+      onStatusChange: (st) => setCoopStatus(st),
+      onRoomUpdate: (room, selfId) => {
+        setCoopRoom(room);
+        setCoopSelfId(selfId);
+        if (room) {
+          engine.syncCoopPlayers(room.players, selfId);
+        } else {
+          engine.clearCoopAvatars();
+        }
+      },
+      onPlayerMoved: (p) => engine.applyRemotePlayerMove(p),
+      onPlayerLeft: (id) => engine.removeRemotePlayer(id),
+      onPlayerShot: (shot) => engine.playRemoteShot(shot),
+      onDeployMap: (mapId) => {
+        if (mapId === 'unrecord') {
+          engine.travelToUnrecord();
+        } else if (mapId === 'factory') {
+          engine.travelToFactory('forklifts');
+        } else {
+          engine.returnToHideout();
+        }
+        openPanelRef.current('none');
+        engine.setInputBlocked(false);
+      },
+      onError: (msg) => showToastRef.current(msg),
+    });
+    coopClientRef.current = coop;
+    engine.attachCoopClient(coop);
+
     return () => {
+      engine.attachCoopClient(null);
+      coop.dispose();
+      coopClientRef.current = null;
       engine.dispose();
       engineRef.current = null;
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
@@ -373,8 +419,8 @@ export default function App() {
   handleRunRaidRef.current = handleRunRaid;
 
   const handleTeleport = (stationId: StationId) => {
-    if (engineRef.current?.getActiveMap() === 'factory') {
-      engineRef.current.returnToHideout();
+    if (engineRef.current?.getActiveMap() !== 'hideout') {
+      engineRef.current?.returnToHideout();
     }
     engineRef.current?.teleportToStation(stationId);
     setPanel('none');
@@ -383,8 +429,8 @@ export default function App() {
   };
 
   const handleParkourStart = () => {
-    if (engineRef.current?.getActiveMap() === 'factory') {
-      engineRef.current.returnToHideout();
+    if (engineRef.current?.getActiveMap() !== 'hideout') {
+      engineRef.current?.returnToHideout();
     }
     engineRef.current?.teleportToParkour();
     setPanel('none');
@@ -401,6 +447,30 @@ export default function App() {
     engineRef.current?.returnToHideout();
     setPanel('none');
     engineRef.current?.setInputBlocked(false);
+  };
+
+  const handleSoloUnrecord = () => {
+    engineRef.current?.travelToUnrecord();
+    setPanel('none');
+    engineRef.current?.setInputBlocked(false);
+  };
+
+  const handleCoopDeploy = (mapId: MapId) => {
+    coopClientRef.current?.deployMap(mapId);
+    if (mapId === 'unrecord') engineRef.current?.travelToUnrecord();
+    else if (mapId === 'factory') engineRef.current?.travelToFactory('forklifts');
+    else engineRef.current?.returnToHideout();
+    setPanel('none');
+    engineRef.current?.setInputBlocked(false);
+  };
+
+  const handleCopyRoomCode = async (code: string) => {
+    try {
+      await navigator.clipboard.writeText(code);
+      showToast(`Szobakód másolva: ${code}`);
+    } catch {
+      showToast(`Szobakód: ${code}`);
+    }
   };
 
   return (
@@ -808,13 +878,20 @@ export default function App() {
                 Parkour
               </button>
               <button
+                onClick={() => openPanel('coop')}
+                className="flex items-center gap-1.5 border border-[#6e8a62]/80 bg-[#1a2219] px-3 py-1.5 text-xs font-semibold text-[#cbe5bf] hover:border-[#8fc77f] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <Users className="h-3.5 w-3.5 text-[#8fc77f]" />
+                {coopRoom ? `Co-op (${coopRoom.players.length}/4)` : 'Co-op'}
+              </button>
+              <button
                 onClick={() => openPanel('factory_map')}
                 className="flex items-center gap-1.5 border border-[#c89d54]/70 bg-[#262115] px-3 py-1.5 text-xs font-semibold text-[#f2d38a] hover:border-[#f0cf80] transition-colors cursor-pointer whitespace-nowrap shrink-0"
               >
                 <Compass className="h-3.5 w-3.5 text-[#f0c05a]" />
                 {telemetry.activeMap === 'factory' ? 'Térkép (M)' : 'Factory'}
               </button>
-              {telemetry.activeMap === 'factory' ? (
+              {telemetry.activeMap === 'factory' || telemetry.activeMap === 'unrecord' ? (
                 <button
                   onClick={handleReturnHideout}
                   className="flex items-center gap-1.5 border border-[#6e8a62] bg-[#1a2417] px-3 py-1.5 text-xs font-medium text-[#cbe5bf] hover:border-[#8fc77f] transition-colors cursor-pointer whitespace-nowrap shrink-0"
@@ -867,7 +944,7 @@ export default function App() {
                 {isFullscreen ? 'Kilépés' : 'Teljes képernyő'}
               </button>
               <span className="hidden pl-2 text-[11px] text-[#8d897f] xl:inline whitespace-nowrap">
-                WASD · C Guggolás · 1-4 Fegyver · R Töltés
+                WASD · Q/E Kihajlás · C Guggolás · 1-4 Fegyver · R Töltés
               </span>
             </div>
           )}
@@ -976,6 +1053,22 @@ export default function App() {
           settings={save.graphics ?? DEFAULT_GRAPHICS}
           telemetry={telemetry}
           onChange={handleGraphicsChange}
+          onClose={handleClosePanel}
+        />
+      )}
+
+      {panel === 'coop' && (
+        <CoopPanel
+          status={coopStatus}
+          room={coopRoom}
+          selfId={coopSelfId}
+          activeMap={telemetry.activeMap ?? 'hideout'}
+          onCreateRoom={(n) => coopClientRef.current?.createRoom(n, 'unrecord')}
+          onJoinRoom={(code, n) => coopClientRef.current?.joinRoom(code, n)}
+          onLeaveRoom={() => coopClientRef.current?.leaveRoom()}
+          onDeployMap={handleCoopDeploy}
+          onSoloUnrecord={handleSoloUnrecord}
+          onCopyCode={handleCopyRoomCode}
           onClose={handleClosePanel}
         />
       )}

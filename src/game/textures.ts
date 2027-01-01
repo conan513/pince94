@@ -1059,14 +1059,32 @@ function buildPegboardMap(anisotropy: number): THREE.CanvasTexture {
 }
 
 function buildContactShadowMap(): THREE.CanvasTexture {
-  const [c, ctx] = createCanvas(256);
-  const g = ctx.createRadialGradient(128, 128, 12, 128, 128, 120);
-  g.addColorStop(0, 'rgba(0,0,0,0.62)');
-  g.addColorStop(0.55, 'rgba(0,0,0,0.28)');
-  g.addColorStop(1, 'rgba(0,0,0,0)');
-  ctx.fillStyle = g;
-  ctx.fillRect(0, 0, 256, 256);
+  const S = 256;
+  const [c, ctx] = createCanvas(S);
+  const img = ctx.createImageData(S, S);
+  const data = img.data;
+  const rand = mulberry32(4419);
+  for (let y = 0; y < S; y++) {
+    const ny = (y / (S - 1)) * 2 - 1;
+    for (let x = 0; x < S; x++) {
+      const nx = (x / (S - 1)) * 2 - 1;
+      // Soft rounded-rect / Gaussian blend (natural under both cylinders and rectangular crates/pillars)
+      const r2 = nx * nx + ny * ny;
+      const r = Math.sqrt(r2);
+      const t = Math.max(0, 1 - r);
+      // Smooth quintic-like falloff + slight dither eliminates 8-bit concentric banding completely
+      const val = Math.pow(t, 2.35) * Math.exp(-r2 * 0.65);
+      const byte = Math.max(0, Math.min(255, Math.round(val * 255 + (rand() - 0.5) * 2.2)));
+      const idx = (y * S + x) * 4;
+      data[idx] = byte;
+      data[idx + 1] = byte;
+      data[idx + 2] = byte;
+      data[idx + 3] = 255;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
   const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.NoColorSpace;
   tex.needsUpdate = true;
   return tex;
 }

@@ -140,9 +140,10 @@ export type ActivePanel =
   | 'graphics'
   | 'raid'
   | 'time'
-  | 'factory_map';
+  | 'factory_map'
+  | 'coop';
 
-export type MapId = 'hideout' | 'factory';
+export type MapId = 'hideout' | 'factory' | 'unrecord';
 
 export type FactorySpawnId =
   | 'forklifts'
@@ -274,4 +275,6 @@ export interface EngineTelemetry {
   enemyTotal?: number;
   enemyKills?: number;
   damageFlash?: number;
+  coopRoomCode?: string | null;
+  coopPlayerCount?: number;
 }

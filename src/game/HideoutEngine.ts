@@ -14,6 +14,9 @@ import { HumanoidRagdoll } from './ragdoll';
 import { FACTORY_SPAWNS } from './factoryData';
 import type { BuiltFactoryMap } from './factoryMap';
 import type { FactoryAIManager } from './factoryAI';
+import type { BuiltUnrecordMap } from './unrecordMap';
+import { CoopAvatar } from './coopAvatar';
+import type { CoopClient, CoopPlayerState, CoopShotEvent } from './coopClient';
 import { buildHideoutScene, BuiltHideout } from './sceneBuilder';
 import { createTextureLibrary, TextureLibrary } from './textures';
 import {
@@ -799,10 +802,10 @@ class BunkerSSAOPass extends Pass {
         uFar: { value: camera.far },
         uAspect: { value: camera.aspect },
         uTanHalfFov: { value: Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5)) },
-        uRadius: { value: 0.56 },
+        uRadius: { value: 0.72 },
         uGIRadius: { value: 2.8 },
-        uBias: { value: 0.036 },
-        uStrength: { value: 1.25 },
+        uBias: { value: 0.012 },
+        uStrength: { value: 1.52 },
       },
       vertexShader: /* glsl */ `
         varying vec2 vUv;
@@ -868,18 +871,21 @@ class BunkerSSAOPass extends Pass {
           vec3 tangent = normalize(rvec - normal * dot(rvec, normal));
           vec3 bitangent = cross(normal, tangent);
 
-          // 1. Tight 8-tap hemisphere SSAO for crisp corner & contact shadows
-          float occ = 0.0;
-          const int AO_SAMPLES = 8;
-          for (int i = 0; i < AO_SAMPLES; i++) {
-            float fi = (float(i) + 0.5) / float(AO_SAMPLES);
-            float phi = float(i) * 2.39996323;
+          // 1. Dual-scale 16-tap Hemisphere Contact & Architectural Corner SSAO
+          //    Inner 8 taps hug tight contact creases (pillars, barrel belly, table legs, rubble pebbles)
+          //    Outer 8 taps soften wall-floor seams, ceiling coves & behind-furniture pockets
+          float occNear = 0.0;
+          float occFar = 0.0;
+          const int AO_NEAR = 8;
+          for (int i = 0; i < AO_NEAR; i++) {
+            float fi = (float(i) + 0.5) / float(AO_NEAR);
+            float phi = float(i) * 2.39996323 + angle * 0.35;
             float rad = sqrt(fi);
-            float zH = sqrt(max(0.02, 1.0 - fi * 0.88));
+            float zH = sqrt(max(0.03, 1.0 - fi * 0.86));
             vec3 hemi = normalize(vec3(cos(phi) * rad, sin(phi) * rad, zH));
             vec3 sampleDir = tangent * hemi.x + bitangent * hemi.y + normal * hemi.z;
-            float scale = mix(0.2, 1.0, fi * fi);
-            vec3 samplePos = pos + sampleDir * (uRadius * scale);
+            float nearR = uRadius * mix(0.055, 0.28, fi);
+            vec3 samplePos = pos + sampleDir * nearR;
 
             vec2 sUv = projectToUv(samplePos);
             if (sUv.x < 0.002 || sUv.x > 0.998 || sUv.y < 0.002 || sUv.y > 0.998) continue;
@@ -889,14 +895,38 @@ class BunkerSSAOPass extends Pass {
             float occZ = -linearDepth(sRaw);
             float delta = occZ - samplePos.z;
             float distSep = abs(pos.z - occZ);
-            float bias = uBias + d * 0.0045;
-            float rangeCheck = 1.0 - smoothstep(uRadius * 0.45, uRadius * 1.1, distSep);
-            occ += smoothstep(bias, bias + uRadius * 0.18, delta) * rangeCheck;
+            float biasNear = 0.007 + d * 0.0018;
+            float rangeCheck = 1.0 - smoothstep(nearR * 0.65, nearR * 2.2, distSep);
+            occNear += smoothstep(biasNear, biasNear + nearR * 0.55, delta) * rangeCheck;
+          }
+          const int AO_FAR = 8;
+          for (int i = 0; i < AO_FAR; i++) {
+            float fi = (float(i) + 0.5) / float(AO_FAR);
+            float phi = float(i) * 2.39996323 + 0.82;
+            float rad = sqrt(fi);
+            float zH = sqrt(max(0.02, 1.0 - fi * 0.88));
+            vec3 hemi = normalize(vec3(cos(phi) * rad, sin(phi) * rad, zH));
+            vec3 sampleDir = tangent * hemi.x + bitangent * hemi.y + normal * hemi.z;
+            float farR = uRadius * mix(0.38, 1.18, fi * fi);
+            vec3 samplePos = pos + sampleDir * farR;
+
+            vec2 sUv = projectToUv(samplePos);
+            if (sUv.x < 0.002 || sUv.x > 0.998 || sUv.y < 0.002 || sUv.y > 0.998) continue;
+
+            float sRaw = texture2D(tDepth, sUv).r;
+            if (sRaw >= 0.9999) continue;
+            float occZ = -linearDepth(sRaw);
+            float delta = occZ - samplePos.z;
+            float distSep = abs(pos.z - occZ);
+            float biasFar = uBias + d * 0.0032;
+            float rangeCheck = 1.0 - smoothstep(uRadius * 0.5, uRadius * 1.35, distSep);
+            occFar += smoothstep(biasFar, biasFar + uRadius * 0.22, delta) * rangeCheck;
           }
 
-          float ao = 1.0 - (occ / float(AO_SAMPLES)) * uStrength;
-          ao = mix(ao, 1.0, smoothstep(14.0, 26.0, d));
-          ao = clamp(ao, 0.24, 1.0);
+          float occCombined = (occNear / float(AO_NEAR)) * 0.58 + (occFar / float(AO_FAR)) * 0.42;
+          float ao = 1.0 - occCombined * uStrength;
+          ao = mix(ao, 1.0, smoothstep(14.0, 28.0, d));
+          ao = clamp(ao, 0.14, 1.0);
 
           // 2. Smooth 16-tap real-time Screen-Space Color-Bleed GI (SSGI)
           // Samples true HDR surface colors nearby with soft cross-filtering to eliminate polka-dot noise
@@ -1009,9 +1039,9 @@ class BunkerSSAOPass extends Pass {
               float d = linearDepth(texture2D(tDepth, uv).r);
               vec3 n = normalize(texture2D(tNormal, uv).rgb * 2.0 - 1.0 + vec3(0.0, 0.0, 1e-4));
               float dDiff = abs(d - centerD);
-              float spatial = exp(-float(x * x + y * y) * 0.2);
-              float depthW = exp(-dDiff * 7.5);
-              float normW = pow(max(0.0, dot(centerN, n)), 6.0);
+              float spatial = exp(-float(x * x + y * y) * 0.30);
+              float depthW = exp(-dDiff * 13.5);
+              float normW = pow(max(0.0, dot(centerN, n)), 10.0);
               float w = spatial * depthW * max(0.02, normW);
               vec4 s = texture2D(tAO, uv);
               sumGI += s.rgb * w;
@@ -1033,7 +1063,7 @@ class BunkerSSAOPass extends Pass {
         tAO: { value: this.aoRT.texture },
         tFgMask: { value: this.fgMaskRT.texture },
         uEnabled: { value: 1.0 },
-        uPower: { value: 1.16 },
+        uPower: { value: 1.32 },
         uGIStrength: { value: 0.48 },
       },
       vertexShader: /* glsl */ `
@@ -1055,7 +1085,7 @@ class BunkerSSAOPass extends Pass {
         void main() {
           vec4 tex = texture2D(tDiffuse, vUv);
           vec4 s = texture2D(tAO, vUv);
-          float ao = clamp(s.a, 0.24, 1.0);
+          float ao = clamp(s.a, 0.14, 1.0);
           vec3 gi = max(vec3(0.0), s.rgb);
           float fg = texture2D(tFgMask, vUv).r;
           float worldMask = uEnabled * (1.0 - smoothstep(0.15, 0.65, fg));
@@ -1392,6 +1422,15 @@ export class HideoutEngine {
   private factory: BuiltFactoryMap | null = null;
   private factoryAI: FactoryAIManager | null = null;
   private factoryLoadPromise: Promise<void> | null = null;
+  private unrecordPhysics: BunkerPhysics | null = null;
+  private unrecord: BuiltUnrecordMap | null = null;
+  private unrecordRagdoll: HumanoidRagdoll | null = null;
+  private unrecordLoadPromise: Promise<void> | null = null;
+  private coopGroup = new THREE.Group();
+  private coopAvatars = new Map<string, CoopAvatar>();
+  private coopPlayerMaps = new Map<string, MapId>();
+  private coopClient: CoopClient | null = null;
+  private coopSelfId: string | null = null;
   private impactHandler: NonNullable<BunkerPhysics['onImpact']> | null = null;
   private activeMap: MapId = 'hideout';
   private lastFactorySpawn: FactorySpawnId = 'forklifts';
@@ -1432,6 +1471,10 @@ export class HideoutEngine {
   private shotRaycaster = new THREE.Raycaster();
   private aimRaycaster = new THREE.Raycaster();
   private wallRaycaster = new THREE.Raycaster();
+  private readonly _leanRaycaster = new THREE.Raycaster();
+  private readonly _leanOrigin = new THREE.Vector3();
+  private readonly _leanDir = new THREE.Vector3();
+  private leanAmount = 0;
   private currentTarget: InteractTarget | null = null;
   private heldProp: DynamicProp | null = null;
 
@@ -1674,7 +1717,7 @@ export class HideoutEngine {
     this.scene.background = new THREE.Color(0x06080a);
     this.scene.fog = new THREE.FogExp2(0x090b0d, 0.02);
 
-    this.camera = new THREE.PerspectiveCamera(this.graphics.fov, w / h, 0.08, 160);
+    this.camera = new THREE.PerspectiveCamera(this.graphics.fov, w / h, 0.08, 260);
     this.camera.rotation.order = 'YXZ';
 
     // Physically-matched colored Bunker GI probe (replaces sterile white RoomEnvironment!)
@@ -1837,6 +1880,7 @@ export class HideoutEngine {
 
     this.built = buildHideoutScene(this.textures, this.hideoutPhysics);
     this.scene.add(this.built.root);
+    this.scene.add(this.coopGroup);
     this.camera.add(this.built.atmosphere.flashlightCone);
     this.built.applyStationLevels(this.levels, initialStash);
     this.built.dustPoints.visible = this.graphics.dustEnabled;
@@ -1871,11 +1915,14 @@ export class HideoutEngine {
       this.ssaoPass.aoEnabled = this.graphics.ssaoEnabled ?? true;
       this.ssaoPass.needsDepthOnly = true;
       this.composer.addPass(this.ssaoPass);
-      // Real shadow-mapped raymarched volumetric god-rays (stops physically behind bars, shelves, crates, pillars & walls!)
+      // Real shadow-mapped raymarched volumetric god-rays driven by the ONE single global DirectionalLight sun
+      if (this.renderer.capabilities.maxTextureSize < 4096) {
+        this.built.sunLight.shadow.mapSize.set(2048, 2048);
+      }
       this.volumetricPass = new VolumetricLightPass(
         this.camera,
         this.ssaoPass.depthTexture,
-        this.built.daylightWindows,
+        this.built.sunLight,
         w,
         h,
       );
@@ -2418,6 +2465,7 @@ export class HideoutEngine {
     this.isAiming = false;
     this.isFiring = false;
     this.reloading = false;
+    this.leanAmount = 0;
     this.stress = Math.min(1, this.stress + (reason === 'recoil' ? 0.52 : 0.42));
 
     if (this.heldProp) {
@@ -2590,6 +2638,8 @@ export class HideoutEngine {
     this.playerHp = 100;
     this.damageFlash = 0;
     this.built.root.visible = false;
+    if (this.unrecord) this.unrecord.root.visible = false;
+    this.built.sunLight.visible = true;
     factory.root.visible = true;
     factoryAI.root.visible = true;
     factoryAI.resetAll();
@@ -2618,6 +2668,7 @@ export class HideoutEngine {
     this.pitch = -0.02;
     this.onGround = true;
     this.crouching = false;
+    this.leanAmount = 0;
     this.currentTarget = null;
     this.callbacks.onInteractTarget(null);
     this.clearDecals();
@@ -2642,6 +2693,7 @@ export class HideoutEngine {
     this.pitch = -0.02;
     this.onGround = true;
     this.crouching = false;
+    this.leanAmount = 0;
     this.clearDecals();
     this.callbacks.onToast?.(`Elesett! Újraéledés: ${sp.label}`);
   }
@@ -2655,16 +2707,20 @@ export class HideoutEngine {
     this.playerHp = 100;
     this.damageFlash = 0;
     this.factory && (this.factory.root.visible = false);
+    if (this.unrecord) this.unrecord.root.visible = false;
     if (this.factoryAI) {
       this.factoryAI.root.visible = false;
       this.factoryAI.deactivateRagdolls();
     }
     this.built.root.visible = true;
+    this.built.sunLight.visible = true;
     this.physics = this.hideoutPhysics;
     this.ragdoll = this.hideoutRagdoll;
     const showDbg = Boolean(this.graphics.showColliders);
     this.factoryPhysics?.setDebugVisible(false);
     this.factoryRagdoll?.setDebugVisible(false);
+    this.unrecordPhysics?.setDebugVisible(false);
+    this.unrecordRagdoll?.setDebugVisible(false);
     this.hideoutPhysics.setDebugVisible(showDbg);
     this.hideoutRagdoll.setDebugVisible(showDbg);
     this.camera.far = 60;
@@ -2684,6 +2740,7 @@ export class HideoutEngine {
     this.pitch = -0.04;
     this.onGround = true;
     this.crouching = false;
+    this.leanAmount = 0;
     this.currentTarget = null;
     this.callbacks.onInteractTarget(null);
     this.clearDecals();
@@ -2691,6 +2748,181 @@ export class HideoutEngine {
       this.callbacks.onToast?.(`Kivonulás kész: ${extractLabel} → Pince-94`);
     } else {
       this.callbacks.onToast?.('Visszatértél a Pince-94 búvóhelyre.');
+    }
+  }
+
+  private getActiveShootableWalls(): THREE.Object3D[] {
+    if (this.activeMap === 'factory' && this.factory) return this.factory.shootableWalls;
+    if (this.activeMap === 'unrecord' && this.unrecord) return this.unrecord.shootableWalls;
+    return this.built.shootableWalls;
+  }
+
+  private async ensureUnrecordBuilt(): Promise<void> {
+    if (this.unrecord && this.unrecordPhysics && this.unrecordRagdoll) return;
+    if (this.unrecordLoadPromise) {
+      await this.unrecordLoadPromise;
+      return;
+    }
+    this.callbacks.onToast?.('Unrecord: Bejárat betöltése...');
+    this.unrecordLoadPromise = (async () => {
+      const { buildUnrecordMap } = await import('./unrecordMap');
+      if (this.disposed) return;
+      this.unrecordPhysics = new BunkerPhysics('unrecord');
+      this.unrecordPhysics.setDebugVisible(false);
+      this.unrecordPhysics.onImpact = this.impactHandler ?? undefined;
+      this.unrecordRagdoll = new HumanoidRagdoll(
+        this.unrecordPhysics.world,
+        this.unrecordPhysics.getRagdollMaterial(),
+        this.unrecordPhysics.bounds,
+        GROUP_DEFAULT,
+        'factory',
+      );
+      this.unrecordRagdoll.setDebugVisible(false);
+      this.scene.add(this.unrecordRagdoll.debugGroup);
+      this.scene.add(this.unrecordPhysics.debugGroup);
+      this.ssaoPass?.addSkipRoot(this.unrecordPhysics.debugGroup);
+      this.ssaoPass?.addSkipRoot(this.unrecordRagdoll.debugGroup);
+
+      this.unrecord = buildUnrecordMap(this.unrecordPhysics);
+      this.unrecord.root.visible = false;
+      this.scene.add(this.unrecord.root);
+    })();
+    try {
+      await this.unrecordLoadPromise;
+    } finally {
+      this.unrecordLoadPromise = null;
+    }
+  }
+
+  public travelToUnrecord(): void {
+    if (!this.unrecord || !this.unrecordPhysics || !this.unrecordRagdoll) {
+      void this.ensureUnrecordBuilt().then(() => {
+        if (!this.disposed && this.unrecord && this.unrecordPhysics && this.unrecordRagdoll) {
+          this.travelToUnrecord();
+        }
+      });
+      return;
+    }
+    if (this.heldProp) {
+      this.physics.setPropHeld(this.heldProp, false);
+      this.heldProp = null;
+    }
+    this.activeMap = 'unrecord';
+    this.playerHp = 100;
+    this.damageFlash = 0;
+    this.built.root.visible = false;
+    this.built.sunLight.visible = false;
+    if (this.factory) this.factory.root.visible = false;
+    if (this.factoryAI) {
+      this.factoryAI.root.visible = false;
+      this.factoryAI.deactivateRagdolls();
+    }
+    this.unrecord.root.visible = true;
+    this.unrecord.sunLight.visible = true;
+    this.physics = this.unrecordPhysics;
+    this.ragdoll = this.unrecordRagdoll;
+    const showDbg = Boolean(this.graphics.showColliders);
+    this.hideoutPhysics.setDebugVisible(false);
+    this.hideoutRagdoll.setDebugVisible(false);
+    this.factoryPhysics?.setDebugVisible(false);
+    this.factoryRagdoll?.setDebugVisible(false);
+    this.unrecordPhysics.setDebugVisible(showDbg);
+    this.unrecordRagdoll.setDebugVisible(showDbg);
+
+    this.camera.far = 140;
+    this.camera.updateProjectionMatrix();
+    const fog = this.scene.fog as THREE.FogExp2;
+    fog.color.setHex(0xd8dde0);
+    fog.density = 0.011;
+
+    this.ragdollState = 'standing';
+    this.parkourAction = 'none';
+    this.parkourRunActive = false;
+    this.bipodDeployed = false;
+    const sp = this.unrecord.spawn;
+    this.playerPos.set(sp.pos[0], sp.pos[1], sp.pos[2]);
+    this.currentSupportY = 0;
+    this.peakFallY = 0;
+    this.playerVel.set(0, 0, 0);
+    this.yaw = sp.yaw;
+    this.prevYaw = sp.yaw;
+    this.pitch = sp.pitch;
+    this.onGround = true;
+    this.crouching = false;
+    this.leanAmount = 0;
+    this.currentTarget = null;
+    this.callbacks.onInteractTarget(null);
+    this.clearDecals();
+    this.audio.unlock();
+    this.callbacks.onToast?.('Unrecord · 1. szoba: Bejárati udvar');
+  }
+
+  public attachCoopClient(client: CoopClient | null): void {
+    this.coopClient = client;
+    if (!client) {
+      this.coopSelfId = null;
+      this.clearCoopAvatars();
+    }
+  }
+
+  public clearCoopAvatars(): void {
+    for (const av of this.coopAvatars.values()) {
+      this.coopGroup.remove(av.root);
+      av.dispose();
+    }
+    this.coopAvatars.clear();
+    this.coopPlayerMaps.clear();
+  }
+
+  public syncCoopPlayers(players: CoopPlayerState[], selfId: string | null): void {
+    this.coopSelfId = selfId;
+    const alive = new Set<string>();
+    for (const p of players) {
+      if (p.id === selfId) continue;
+      alive.add(p.id);
+      this.applyRemotePlayerMove(p);
+    }
+    for (const id of [...this.coopAvatars.keys()]) {
+      if (!alive.has(id)) this.removeRemotePlayer(id);
+    }
+  }
+
+  public applyRemotePlayerMove(player: CoopPlayerState): void {
+    if (player.id === this.coopSelfId) return;
+    this.coopPlayerMaps.set(player.id, player.mapId);
+    let av = this.coopAvatars.get(player.id);
+    if (!av) {
+      av = new CoopAvatar(player);
+      this.coopAvatars.set(player.id, av);
+      this.coopGroup.add(av.root);
+    } else {
+      av.applyTarget(player, false);
+    }
+    av.root.visible = player.mapId === this.activeMap;
+  }
+
+  public removeRemotePlayer(id: string): void {
+    const av = this.coopAvatars.get(id);
+    if (!av) return;
+    this.coopGroup.remove(av.root);
+    av.dispose();
+    this.coopAvatars.delete(id);
+    this.coopPlayerMaps.delete(id);
+  }
+
+  public playRemoteShot(shot: CoopShotEvent): void {
+    if (shot.id === this.coopSelfId || shot.mapId !== this.activeMap) return;
+    const origin = new THREE.Vector3(shot.ox, shot.oy, shot.oz);
+    const dir = new THREE.Vector3(shot.dx, shot.dy, shot.dz).normalize();
+    const end = origin.clone().addScaledVector(dir, 30);
+    const tGeo = new THREE.BufferGeometry().setFromPoints([origin, end]);
+    const tMat = new THREE.LineBasicMaterial({ color: 0xffd27a, transparent: true, opacity: 0.78 });
+    const line = new THREE.Line(tGeo, tMat);
+    this.scene.add(line);
+    this.activeTracers.push({ line, life: 0.08, maxLife: 0.08 });
+    const dist = origin.distanceTo(this.playerPos);
+    if (dist < 42 && shot.weapon) {
+      this.audio.playGunshot(shot.weapon);
     }
   }
 
@@ -2707,6 +2939,9 @@ export class HideoutEngine {
   private getCurrentZoneName(): string {
     if (this.activeMap === 'factory' && this.factory) {
       return this.factory.zoneNameAt(this.playerPos);
+    }
+    if (this.activeMap === 'unrecord' && this.unrecord) {
+      return this.unrecord.zoneNameAt(this.playerPos);
     }
     const x = this.playerPos.x;
     const z = this.playerPos.z;
@@ -2819,7 +3054,7 @@ export class HideoutEngine {
       this.equipWeapon('toz34');
     } else if (e.code === 'Digit4') {
       this.equipWeapon('ksvk');
-    } else if (e.code === 'Digit0' || e.code === 'KeyQ') {
+    } else if (e.code === 'Digit0') {
       if (this.equippedWeapon) this.equipWeapon(null);
     } else if (e.code === 'KeyR') {
       this.startReload();
@@ -2909,6 +3144,7 @@ export class HideoutEngine {
         this.onGround = false;
       }
     } else if (e.code === 'KeyE') {
+      if (e.repeat) return;
       if (this.heldProp) {
         this.physics.setPropHeld(this.heldProp, false);
         this.heldProp = null;
@@ -3404,8 +3640,7 @@ export class HideoutEngine {
     this.handRollVel += (Math.random() - 0.5) * 2.2 * recScale * adsRec;
 
     const propMeshes = this.physics.props.map((p) => p.mesh);
-    const rangeTargets =
-      this.activeMap === 'factory' && this.factory ? this.factory.shootableWalls : this.built.shootableWalls;
+    const rangeTargets = this.getActiveShootableWalls();
 
     // Anti-wall-clipping check between receiver and muzzle
     let shotOrigin = muzzleWorld;
@@ -3422,6 +3657,15 @@ export class HideoutEngine {
     if (this.activeMap === 'factory' && this.factoryAI) {
       this.factoryAI.notifyGunshot(shotOrigin);
     }
+    this.coopClient?.sendShoot({
+      weapon: this.equippedWeapon,
+      ox: shotOrigin.x,
+      oy: shotOrigin.y,
+      oz: shotOrigin.z,
+      dx: barrelDir.x,
+      dy: barrelDir.y,
+      dz: barrelDir.z,
+    });
 
     const baseDamage =
       spec.id === 'ksvk' ? 160 : spec.id === 'ak74m' ? 38 : spec.id === 'toz34' ? 20 : 28;
@@ -3672,8 +3916,7 @@ export class HideoutEngine {
     if (this.equippedWeapon) {
       this.wallRaycaster.setFromCamera(new THREE.Vector2(0, 0), this.camera);
       this.wallRaycaster.far = 0.85;
-      const activeWalls =
-        this.activeMap === 'factory' && this.factory ? this.factory.shootableWalls : this.built.shootableWalls;
+      const activeWalls = this.getActiveShootableWalls();
       const wHits = this.wallRaycaster.intersectObjects(activeWalls, false);
       if (wHits[0]) {
         targetWallTuck = THREE.MathUtils.clamp((0.85 - wHits[0].distance) / 0.5, 0, 1);
@@ -3723,8 +3966,7 @@ export class HideoutEngine {
       this.camera.updateMatrixWorld(true);
       this.aimRaycaster.setFromCamera(new THREE.Vector2(0, 0), this.camera);
       this.aimRaycaster.far = 45;
-      const activeAimWalls =
-        this.activeMap === 'factory' && this.factory ? this.factory.shootableWalls : this.built.shootableWalls;
+      const activeAimWalls = this.getActiveShootableWalls();
       const aimWall = this.aimRaycaster.intersectObjects(activeAimWalls, false)[0];
       const aimProp = this.aimRaycaster.intersectObjects(
         this.physics.props.map((p) => p.mesh),
@@ -4812,14 +5054,56 @@ export class HideoutEngine {
     this.parkourCamOffsetRoll = THREE.MathUtils.damp(this.parkourCamOffsetRoll, tgtPkRoll, pkRate, Math.max(0.001, dt));
     this.parkourCamOffsetY = THREE.MathUtils.damp(this.parkourCamOffsetY, tgtPkY, pkRate, Math.max(0.001, dt));
 
+    // Tactical Q (left) / E (right) leaning with wall-clipping raycast clamp
+    const isLeanSprint =
+      !this.bipodDeployed && (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight')) && !this.crouching && hSpeed > 3.8;
+    const canLean = !this.inputBlocked && this.ragdollState === 'standing' && this.parkourAction === 'none' && !isLeanSprint;
+    const targetLean = canLean ? (this.keys.has('KeyE') ? 1 : 0) - (this.keys.has('KeyQ') ? 1 : 0) : 0;
+    this.leanAmount = THREE.MathUtils.damp(this.leanAmount, targetLean, 10.5, safeDt);
+    if (Math.abs(this.leanAmount) < 0.0008 && targetLean === 0) {
+      this.leanAmount = 0;
+    }
+
+    const baseCamY = this.playerPos.y + bobY + this.stepJoltY * adsDamp + this.parkourCamOffsetY;
+    let leanOffsetX = 0;
+    let leanOffsetZ = 0;
+    let leanOffsetY = 0;
+    let leanRoll = 0;
+    if (Math.abs(this.leanAmount) > 0.001) {
+      const LEAN_MAX_OFFSET = 0.36;
+      const LEAN_WALL_PAD = 0.16;
+      const LEAN_MAX_DROP = 0.055;
+      const LEAN_MAX_ROLL = 0.21;
+      const leanDir = Math.sign(this.leanAmount);
+      const rawShift = Math.abs(this.leanAmount) * LEAN_MAX_OFFSET;
+
+      this._leanOrigin.set(this.playerPos.x, baseCamY, this.playerPos.z);
+      this._leanDir.set(rightX * leanDir, 0, rightZ * leanDir).normalize();
+      this._leanRaycaster.set(this._leanOrigin, this._leanDir);
+      this._leanRaycaster.near = 0.01;
+      this._leanRaycaster.far = rawShift + LEAN_WALL_PAD;
+      const activeWalls = this.getActiveShootableWalls();
+      const lHits = this._leanRaycaster.intersectObjects(activeWalls, false);
+      const clampedShift = lHits[0]
+        ? Math.min(rawShift, Math.max(0, lHits[0].distance - LEAN_WALL_PAD))
+        : rawShift;
+
+      const safeFrac = rawShift > 0.0001 ? Math.min(1, clampedShift / rawShift) : 0;
+      const absFrac = clampedShift / LEAN_MAX_OFFSET;
+      leanOffsetX = this._leanDir.x * clampedShift;
+      leanOffsetZ = this._leanDir.z * clampedShift;
+      leanOffsetY = -LEAN_MAX_DROP * absFrac;
+      leanRoll = -this.leanAmount * (0.18 + 0.82 * safeFrac) * LEAN_MAX_ROLL;
+    }
+
     this.camera.position.set(
-      this.playerPos.x + bobX - fwdX * this.bodyKickBack + rightX * this.bodyKickSide,
-      this.playerPos.y + bobY + this.stepJoltY * adsDamp + this.parkourCamOffsetY,
-      this.playerPos.z - fwdZ * this.bodyKickBack + rightZ * this.bodyKickSide,
+      this.playerPos.x + bobX - fwdX * this.bodyKickBack + rightX * this.bodyKickSide + leanOffsetX,
+      baseCamY + leanOffsetY,
+      this.playerPos.z - fwdZ * this.bodyKickBack + rightZ * this.bodyKickSide + leanOffsetZ,
     );
     this.camera.rotation.y = this.yaw + trY * tremorAmp + driftY * driftScale + shakeY;
     this.camera.rotation.x = this.pitch + breathCamPitch + this.stepJoltPitch * adsDamp + this.parkourCamOffsetPitch + trP * tremorAmp + driftP * driftScale + shakeP;
-    this.camera.rotation.z = this.camRoll + this.stepJoltRoll * adsDamp + this.bodyKickRoll + this.parkourCamOffsetRoll + shakeR;
+    this.camera.rotation.z = this.camRoll + leanRoll + this.stepJoltRoll * adsDamp + this.bodyKickRoll + this.parkourCamOffsetRoll + shakeR;
 
     // Ultra-wide bodycam lens FOV compensation (so fisheye barrel warp bends edges without cropping the view!) + sprint & ADS zoom
     const opticsFovBoost = this.isAiming ? 0 : opticsAmt * 13.0;
@@ -4853,25 +5137,45 @@ export class HideoutEngine {
     this.built.windowGlassMat.emissive.copy(tod.skyColor);
     this.built.windowGlassMat.emissiveIntensity = Math.min(0.14, tod.windowEmissiveIntensity * 0.075);
     this.built.exterior.update(tod, t);
+
+    // Lock the ONE single global sun DirectionalLight to the exact skybox sunDir covering all 3 Hideout rooms
+    this.built.sunTarget.position.set(9.5, 1.5, 8.9);
+    this.built.sunLight.position
+      .copy(this.built.sunTarget.position)
+      .addScaledVector(tod.sunDir, 60);
+    this.built.sunLight.color.copy(tod.spotColor);
+    this.built.sunLight.intensity = this.built.baseSunIntensity * tod.spotIntensityScale;
+
     for (let i = 0; i < this.built.daylightWindows.length; i++) {
       const w = this.built.daylightWindows[i];
-      w.spot.color.copy(tod.spotColor);
-      w.spot.intensity = w.baseSpotIntensity * tod.spotIntensityScale;
-      w.target.position.set(tod.sunOffsetX, -2.75, tod.sunReachZ);
+      const facing = THREE.MathUtils.clamp(w.outwardNormal.dot(tod.sunDir), 0, 1);
       w.bounce.color.copy(tod.bounceColor);
-      w.bounce.intensity = w.baseBounceIntensity * tod.bounceIntensityScale;
+      // Shaded windows still emit gentle cool sky bounce, sunlit ones are slightly brighter
+      w.bounce.intensity = w.baseBounceIntensity * tod.bounceIntensityScale * (0.55 + 0.65 * facing);
     }
     this.built.parkourCourse.setDaylight(
       tod.skyColor,
       tod.windowEmissiveIntensity,
-      tod.spotColor,
+      tod.sunDir,
+      tod.spotIntensityScale,
+    );
+    this.built.shootingRange.setDaylight(
+      tod.skyColor,
+      tod.windowEmissiveIntensity,
+      tod.sunDir,
       tod.spotIntensityScale,
     );
 
     const fog = this.scene.fog as THREE.FogExp2;
-    fog.color.copy(tod.fogColor);
-    // Matte dielectrics have low envMapIntensity (0.34-0.68), so glossy/metallic/glazed surfaces reflect cleanly!
-    this.scene.environmentIntensity = Math.max(0.16, tod.envIntensity * 1.65);
+    if (this.activeMap === 'unrecord') {
+      fog.color.setHex(0xd8dde0);
+      fog.density = 0.011;
+      this.scene.environmentIntensity = 0.85;
+    } else {
+      fog.color.copy(tod.fogColor);
+      // Matte dielectrics have low envMapIntensity (0.34-0.68), so glossy/metallic/glazed surfaces reflect cleanly!
+      this.scene.environmentIntensity = Math.max(0.16, tod.envIntensity * 1.65);
+    }
 
     // Ceiling lamps brightness + authentic flicker when generator is Lv 1 + subtle daylight contrast balance
     const genPower = (genLvl === 1 ? 0.68 : genLvl === 2 ? 1.05 : 1.38) * tod.lampBoost;
@@ -4942,6 +5246,7 @@ export class HideoutEngine {
       daylightDustColor: tod.dustColor,
       sunOffsetX: tod.sunOffsetX,
       sunReachZ: tod.sunReachZ,
+      sunDir: tod.sunDir,
     });
     if (this.volumetricPass) {
       const hazeFactor = ventLvl === 1 ? 1.15 : ventLvl === 2 ? 0.78 : 0.48;
@@ -4964,6 +5269,7 @@ export class HideoutEngine {
         tod.spotIntensityScale,
         tod.sunOffsetX,
         tod.sunReachZ,
+        tod.sunDir,
       );
       this.factory.update(t, dt);
       if (this.damageFlash > 0) {
@@ -5045,7 +5351,11 @@ export class HideoutEngine {
 
     // Check active map interactables first (Hideout stations OR Factory extraction gates)
     const activeInteractables =
-      this.activeMap === 'factory' && this.factory ? this.factory.interactables : this.built.interactables;
+      this.activeMap === 'factory' && this.factory
+        ? this.factory.interactables
+        : this.activeMap === 'unrecord' && this.unrecord
+          ? this.unrecord.interactables
+          : this.built.interactables;
     const stationHits = this.raycaster.intersectObjects(activeInteractables, false);
     const propMeshes = this.physics.props.map((p) => p.mesh);
     const propHits = this.raycaster.intersectObjects(propMeshes, true);
@@ -5173,6 +5483,25 @@ export class HideoutEngine {
     }
     this.updateEnvironment(elapsed, dt);
 
+    // Sync online co-op remote avatars & stream local movement
+    for (const [id, av] of this.coopAvatars) {
+      const visible = this.coopPlayerMaps.get(id) === this.activeMap;
+      av.root.visible = visible;
+      if (visible) av.update(dt);
+    }
+    this.coopClient?.sendMove({
+      mapId: this.activeMap,
+      x: this.playerPos.x,
+      y: this.playerPos.y,
+      z: this.playerPos.z,
+      yaw: this.yaw,
+      pitch: this.pitch,
+      crouching: this.crouching,
+      lean: this.leanAmount,
+      flashlightOn: this.flashlightOn,
+      weapon: this.equippedWeapon,
+    });
+
     this.raycastTimer += dt;
     if (this.raycastTimer >= 0.08) {
       this.raycastTimer = 0;
@@ -5185,8 +5514,7 @@ export class HideoutEngine {
       // Lightweight fallback eye adaptation on software WebGL (daylight + directional heuristic)
       this.camera.getWorldDirection(_camDir);
       const lookDayWin = Math.max(0, -_camDir.x) * 0.45 + Math.max(0, -_camDir.z) * 0.45;
-      const win0 = this.built.daylightWindows[0];
-      const liveScale = win0 ? win0.spot.intensity / Math.max(1, win0.baseSpotIntensity) : 1.0;
+      const liveScale = this.built.sunLight.intensity / Math.max(0.1, this.built.baseSunIntensity);
       const daylightLoad = THREE.MathUtils.clamp((liveScale - 0.35) * 0.55, 0, 0.65);
       const rangeDark = this.playerPos.x > 11.5 ? -0.35 : 0;
       const targetMult = THREE.MathUtils.clamp(1.02 - lookDayWin * 0.45 - daylightLoad * 0.5 - rangeDark * 0.85, 0.38, 1.65);
@@ -5236,8 +5564,12 @@ export class HideoutEngine {
           }
         };
         for (const win of this.built.daylightWindows) {
-          // Project window group center right on the glass pane (not 0.56m in front on the dark iron mullion!)
-          if (win.spot.intensity > 1.0) pushSource(win.spot.parent ?? win.spot, 0.0, 0.62, 2.0);
+          // Project window group center right on the glass pane (stronger flare when sun enters this wall)
+          if (this.built.sunLight.intensity > 0.15) {
+            const facing = THREE.MathUtils.clamp(win.outwardNormal.dot(this.todState.sunDir), 0, 1);
+            const flarePower = 0.28 + 0.38 * facing;
+            pushSource(win.anchor, 0.0, flarePower, 2.0);
+          }
         }
         for (const lamp of this.built.lampLights) {
           if (lamp.light.intensity > 2.0) pushSource(lamp.light, 1.0, 0.55, 0.0);
@@ -5310,6 +5642,8 @@ export class HideoutEngine {
         enemyTotal: this.activeMap === 'factory' ? this.factoryAI?.getTotalCount() : undefined,
         enemyKills: this.activeMap === 'factory' ? this.factoryAI?.kills : undefined,
         damageFlash: this.activeMap === 'factory' ? this.damageFlash : 0,
+        coopRoomCode: this.coopClient?.getRoom()?.code ?? null,
+        coopPlayerCount: this.coopClient?.getRoom()?.players.length ?? 0,
       });
     }
 
@@ -5328,8 +5662,11 @@ export class HideoutEngine {
     this.audio.dispose();
     this.hideoutRagdoll.dispose();
     this.factoryRagdoll?.dispose();
+    this.unrecordRagdoll?.dispose();
     this.hideoutPhysics.dispose();
     this.factoryPhysics?.dispose();
+    this.unrecordPhysics?.dispose();
+    this.clearCoopAvatars();
     for (const id of WEAPON_ORDER) this.weaponViews[id].dispose();
     this.trueBody.dispose();
     this.sparkGeo.dispose();
@@ -5338,6 +5675,7 @@ export class HideoutEngine {
     this.decalMat.dispose();
     this.factoryAI?.dispose();
     this.factory?.dispose();
+    this.unrecord?.dispose();
     this.built.dispose();
     this.textures.dispose();
     this.ssaoPass?.dispose();

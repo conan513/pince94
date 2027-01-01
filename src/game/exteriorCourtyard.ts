@@ -669,7 +669,9 @@ export function buildExteriorCourtyard(wells: ExteriorWindowWellSpec[]): Exterio
         varying vec3 vDir;
         void main() {
           vDir = normalize(position);
-          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+          // Strip view translation so the skybox is mathematically at infinity (zero parallax, zero 1-frame lag!)
+          vec4 clipPos = projectionMatrix * vec4(mat3(viewMatrix) * position, 1.0);
+          gl_Position = vec4(clipPos.xy, clipPos.w * 0.99999, clipPos.w);
         }
       `,
       fragmentShader: /* glsl */ `
@@ -712,39 +714,63 @@ export function buildExteriorCourtyard(wells: ExteriorWindowWellSpec[]): Exterio
 
         void main() {
           vec3 dir = normalize(vDir);
+          vec3 sunDir = normalize(uSunDir);
           float h = clamp(dir.y, 0.0, 1.0);
-          vec3 col = mix(uHorizonColor, uZenithColor, pow(h, 0.58));
+          vec3 col = mix(uHorizonColor, uZenithColor, pow(h, 0.54));
 
-          // Solar scattering halo + crisp soft sun disc
-          float sunDot = max(dot(dir, normalize(uSunDir)), 0.0);
-          float halo = pow(sunDot, 10.0) * 0.34 + pow(sunDot, 64.0) * 0.45;
-          float disc = smoothstep(0.9965, 0.9990, sunDot) * 1.4;
-          col += uSunColor * (halo + disc) * clamp(uDayAmount * 1.15, 0.08, 1.0);
+          // Rayleigh horizon glow skewed toward the sun azimuth (stronger during low golden/dawn sun)
+          float sunDot = max(dot(dir, sunDir), 0.0);
+          float lowSun = 1.0 - smoothstep(0.08, 0.58, sunDir.y);
+          float horizonBand = exp(-abs(dir.y) * 5.2);
+          col += uSunColor * pow(sunDot, 4.0) * (0.10 + 0.26 * lowSun) * (0.35 + 0.65 * horizonBand) * clamp(uDayAmount * 1.25, 0.04, 1.0);
 
-          // Gently drifting Eastern European clouds
+          // Physically scaled solar disc (~0.9° HDR core for realistic distant Sun) + layered Mie aureole & corona
+          float mieWide = pow(sunDot, 28.0) * 0.36;
+          float mieCore = pow(sunDot, 320.0) * 1.65;
+          float sunDisc = smoothstep(0.99980, 0.99993, sunDot) * 5.2;
+          float sunPower = clamp(uDayAmount * 1.25, 0.0, 1.0);
+
+          // Gently drifting Eastern European clouds with sun silver-lining occlusion
+          float cloudDensity = 0.0;
+          vec3 cloudCol = uCloudColor;
           if (dir.y > 0.015) {
             vec2 cloudUv = dir.xz / (dir.y + 0.19) * 1.25 + vec2(uTime * 0.0085, uTime * 0.004);
             float c1 = fbm(cloudUv);
             float c2 = fbm(cloudUv * 2.1 - vec2(uTime * 0.012, 0.0));
             float density = smoothstep(0.42, 0.78, c1 * 0.72 + c2 * 0.28);
             float horizonFade = smoothstep(0.015, 0.18, dir.y);
-            vec3 cLit = mix(uCloudColor * 0.78, uCloudColor * 1.12 + uSunColor * 0.22, pow(sunDot, 3.0) * 0.6 + c2 * 0.35);
-            col = mix(col, cLit, density * horizonFade * 0.78);
+            cloudDensity = density * horizonFade * 0.80;
+            // Bright translucent silver-lining when clouds drift across the solar aureole
+            float silver = pow(sunDot, 8.0) * (1.0 - density * 0.55) * 0.65 + c2 * 0.32;
+            cloudCol = mix(uCloudColor * 0.76, uCloudColor * 1.14 + uSunColor * 0.30, silver);
           }
 
-          // Subtle twinkling stars at night
-          if (uStarAmount > 0.01 && dir.y > 0.06) {
-            vec2 starUv = floor(dir.xz / (dir.y + 0.35) * 95.0);
-            float sr = hash21(starUv);
-            if (sr > 0.992) {
-              float tw = 0.65 + 0.35 * sin(uTime * 2.4 + sr * 120.0);
-              col += vec3(0.82, 0.88, 1.0) * tw * uStarAmount * smoothstep(0.06, 0.32, dir.y) * 0.75;
+          // Sun disc is naturally dimmed behind thick clouds while keeping halo visible
+          float sunOcclusion = 1.0 - cloudDensity * 0.82;
+          col += uSunColor * (mieWide + mieCore + sunDisc * sunOcclusion) * sunPower;
+          col = mix(col, cloudCol, cloudDensity);
+
+          // Crisp distant moon disc & cool atmospheric glow at night along the same sky dome
+          if (uStarAmount > 0.01) {
+            vec3 moonDir = normalize(vec3(-sunDir.x * 0.65, max(0.28, abs(sunDir.y) * 0.85 + 0.2), -0.62));
+            float moonDot = max(dot(dir, moonDir), 0.0);
+            float moonHalo = pow(moonDot, 36.0) * 0.16 + pow(moonDot, 240.0) * 0.35;
+            float moonDisc = smoothstep(0.99972, 0.99988, moonDot) * 1.25;
+            col += vec3(0.72, 0.82, 1.0) * (moonHalo + moonDisc * (1.0 - cloudDensity * 0.85)) * uStarAmount;
+
+            if (dir.y > 0.06) {
+              vec2 starUv = floor(dir.xz / (dir.y + 0.35) * 95.0);
+              float sr = hash21(starUv);
+              if (sr > 0.992) {
+                float tw = 0.65 + 0.35 * sin(uTime * 2.4 + sr * 120.0);
+                col += vec3(0.82, 0.88, 1.0) * tw * uStarAmount * (1.0 - cloudDensity) * smoothstep(0.06, 0.32, dir.y) * 0.78;
+              }
             }
           }
 
           // Darken smoothly below horizon
           if (dir.y < 0.0) {
-            col = mix(uHorizonColor * 0.55, vec3(0.08, 0.09, 0.1), smoothstep(0.0, -0.25, dir.y));
+            col = mix(uHorizonColor * 0.52, vec3(0.07, 0.08, 0.09), smoothstep(0.0, -0.25, dir.y));
           }
 
           gl_FragColor = vec4(col, 1.0);
@@ -757,7 +783,8 @@ export function buildExteriorCourtyard(wells: ExteriorWindowWellSpec[]): Exterio
       fog: false,
     }),
   );
-  const skyMesh = new THREE.Mesh(track(new THREE.SphereGeometry(118, 28, 18)), skyMat);
+  // True infinite-distance celestial skybox (view-translation stripped in vertex shader -> zero parallax!)
+  const skyMesh = new THREE.Mesh(track(new THREE.SphereGeometry(200, 48, 32)), skyMat);
   skyMesh.name = 'exterior_sky_dome';
   skyMesh.renderOrder = -10;
   skyMesh.frustumCulled = false;
@@ -859,7 +886,12 @@ export function buildExteriorCourtyard(wells: ExteriorWindowWellSpec[]): Exterio
   };
   addApronN(-13.26, -7.49);
   addApronN(-4.91, 4.71);
-  addApronN(7.29, 26.0);
+  addApronN(7.29, 32.5);
+  // Narrow North ground strip closing up against the Shooting Range exterior wall (z = -9.18..-8.85)
+  const rangeApronN = new THREE.Mesh(track(new THREE.PlaneGeometry(20.5, 0.5)), groundMat);
+  rangeApronN.rotation.x = -Math.PI / 2;
+  rangeApronN.position.set(22.25, GROUND_Y, -9.02);
+  root.add(rangeApronN);
 
   const addApronW = (zMin: number, zMax: number) => {
     const m = new THREE.Mesh(track(new THREE.PlaneGeometry(1.09, zMax - zMin)), groundMat);
@@ -870,6 +902,11 @@ export function buildExteriorCourtyard(wells: ExteriorWindowWellSpec[]): Exterio
   addApronW(-9.18, -3.74);
   addApronW(-1.26, 0.46);
   addApronW(2.74, 24.0);
+  // Continuous West courtyard apron filling the gap between westGround (x = -13.26) and Parkour Wing West wall (x = -1.95)
+  const parkourApronW = new THREE.Mesh(track(new THREE.PlaneGeometry(11.4, 25.0)), groundMat);
+  parkourApronW.rotation.x = -Math.PI / 2;
+  parkourApronW.position.set(-7.6, GROUND_Y, 21.5);
+  root.add(parkourApronW);
 
   // Subtle asphalt courtyard road strip beyond the basement wall
   const roadN = new THREE.Mesh(track(new THREE.BoxGeometry(52, 0.04, 4.6)), asphaltMat);
@@ -1256,11 +1293,8 @@ export function buildExteriorCourtyard(wells: ExteriorWindowWellSpec[]): Exterio
     sharedUniforms.uTime.value = time;
     skyUniforms.uTime.value = time;
 
-    // Physical sun vector pointing roughly from the North-West / South arc so windows show rich sky light & sunsets
-    const azRad = THREE.MathUtils.degToRad(tod.sunAzimuthDeg + 180);
-    const elRad = THREE.MathUtils.degToRad(Math.max(-15, tod.sunElevationDeg));
-    const cosEl = Math.cos(elRad);
-    _sunDir.set(Math.sin(azRad) * cosEl, Math.max(0.08, Math.sin(elRad)), Math.cos(azRad) * cosEl * -0.55 - 0.55).normalize();
+    // Use the exact same global sun direction vector as the interior DirectionalLight & volumetric shafts
+    _sunDir.copy(tod.sunDir);
 
     const dayAmt = THREE.MathUtils.clamp((tod.sunElevationDeg + 6) / 36, 0, 1);
     const goldenAmt =

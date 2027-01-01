@@ -10,6 +10,7 @@ import {
   ExteriorCourtyardHandle,
   ExteriorWindowWellSpec,
 } from './exteriorCourtyard';
+import { createGroundingKit } from './grounding';
 import { ITEM_DEFS } from './hideoutData';
 import { buildParkourCourse, ParkourCourseHandle } from './parkourCourse';
 import { BunkerPhysics, ColliderShapeSpec } from './physics';
@@ -48,12 +49,14 @@ export interface BuiltHideout {
   heaterGlow: THREE.MeshStandardMaterial;
   windowGlassMat: THREE.MeshStandardMaterial;
   exterior: ExteriorCourtyardHandle;
+  sunLight: THREE.DirectionalLight;
+  sunTarget: THREE.Object3D;
+  baseSunIntensity: number;
   daylightWindows: {
-    spot: THREE.SpotLight;
-    baseSpotIntensity: number;
+    anchor: THREE.Object3D;
     bounce: THREE.PointLight;
     baseBounceIntensity: number;
-    target: THREE.Object3D;
+    outwardNormal: THREE.Vector3;
   }[];
   giBounceLights: {
     light: THREE.PointLight;
@@ -109,7 +112,8 @@ function addContactShadow(
 ): THREE.Mesh {
   const geo = new THREE.PlaneGeometry(sx, sz);
   const mat = new THREE.MeshBasicMaterial({
-    map: tex.contactShadowMap,
+    color: 0x000000,
+    alphaMap: tex.contactShadowMap,
     transparent: true,
     opacity,
     depthWrite: false,
@@ -754,6 +758,17 @@ export function buildHideoutScene(tex: TextureLibrary, physics: BunkerPhysics): 
   ceiling.position.y = H;
   root.add(ceiling);
 
+  // Solid shadow-casting roof slab directly above the cellar ceiling so the single global sun
+  // DirectionalLight NEVER leaks through the roof and enters strictly through the 4 window cutouts!
+  const roofBlockerMat = trackMat(
+    new THREE.MeshBasicMaterial({ color: 0x050506, colorWrite: false, depthWrite: false }),
+  );
+  const roofBlocker = new THREE.Mesh(new THREE.BoxGeometry(W + 1.0, 0.36, D + 1.0), roofBlockerMat);
+  roofBlocker.position.set(0, H + 0.14, 0);
+  roofBlocker.castShadow = true;
+  roofBlocker.receiveShadow = false;
+  root.add(roofBlocker);
+
   // Perimeter walls (world-space 1:1 UV density so every wall and lintel stays sharp and unstretched)
   // Segmented North wall leaving real cutouts for both cellar windows:
   //   Win #1: x ∈ [-7.325, -5.075], y ∈ [2.21, 3.29]
@@ -792,16 +807,19 @@ export function buildHideoutScene(tex: TextureLibrary, physics: BunkerPhysics): 
   // Segmented South wall leaving open doorway at x ∈ [2.5, 5.7], y ∈ [0, 2.9] into the Parkour Training Wing
   const southWallWest = new THREE.Mesh(applyWallBoxUVs(new THREE.BoxGeometry(14.5, H, 0.35), 14.5, H, 0.35, H * 0.5, 3.8, H, 1.2), wallMat);
   southWallWest.position.set(-4.75, H * 0.5, D * 0.5);
+  southWallWest.castShadow = true;
   southWallWest.receiveShadow = true;
   root.add(southWallWest);
 
   const southWallEast = new THREE.Mesh(applyWallBoxUVs(new THREE.BoxGeometry(6.3, H, 0.35), 6.3, H, 0.35, H * 0.5, 3.8, H, 18.9), wallMat);
   southWallEast.position.set(8.85, H * 0.5, D * 0.5);
+  southWallEast.castShadow = true;
   southWallEast.receiveShadow = true;
   root.add(southWallEast);
 
   const southWallLintel = new THREE.Mesh(applyWallBoxUVs(new THREE.BoxGeometry(3.2, 0.9, 0.35), 3.2, 0.9, 0.35, 3.35, 3.8, H, 15.7), wallMat);
   southWallLintel.position.set(4.1, 3.35, D * 0.5);
+  southWallLintel.castShadow = true;
   southWallLintel.receiveShadow = true;
   root.add(southWallLintel);
 
@@ -842,16 +860,19 @@ export function buildHideoutScene(tex: TextureLibrary, physics: BunkerPhysics): 
   // Segmented East wall leaving open doorway at z ∈ [-7.4, -3.8], y ∈ [0, 2.8] into the Shooting Range
   const eastWallSouth = new THREE.Mesh(applyWallBoxUVs(new THREE.BoxGeometry(0.35, H, 12.8), 0.35, H, 12.8, H * 0.5, 3.8, H, 5.2), wallMat);
   eastWallSouth.position.set(W * 0.5, H * 0.5, 2.6);
+  eastWallSouth.castShadow = true;
   eastWallSouth.receiveShadow = true;
   root.add(eastWallSouth);
 
   const eastWallNorth = new THREE.Mesh(applyWallBoxUVs(new THREE.BoxGeometry(0.35, H, 1.6), 0.35, H, 1.6, H * 0.5, 3.8, H, 0), wallMat);
   eastWallNorth.position.set(W * 0.5, H * 0.5, -8.2);
+  eastWallNorth.castShadow = true;
   eastWallNorth.receiveShadow = true;
   root.add(eastWallNorth);
 
   const eastWallLintel = new THREE.Mesh(applyWallBoxUVs(new THREE.BoxGeometry(0.35, 1.0, 3.6), 0.35, 1.0, 3.6, 3.3, 3.8, H, 1.6), wallMat);
   eastWallLintel.position.set(W * 0.5, 3.3, -5.6);
+  eastWallLintel.castShadow = true;
   eastWallLintel.receiveShadow = true;
   root.add(eastWallLintel);
 
@@ -867,14 +888,34 @@ export function buildHideoutScene(tex: TextureLibrary, physics: BunkerPhysics): 
     eastWallLintel,
   ];
 
-  // Concrete baseboard plinth around perimeter
-  const plinthMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x2f312e, roughness: 0.92 }));
-  const pNorth = new THREE.Mesh(new THREE.BoxGeometry(W, 0.16, 0.42), plinthMat);
-  pNorth.position.set(0, 0.08, -D * 0.5 + 0.04);
-  root.add(pNorth);
-  const pSouth = pNorth.clone();
-  pSouth.position.z = D * 0.5 - 0.04;
-  root.add(pSouth);
+  // Shared grounding kit: pure 0x000000 + linear dithered alphaMap AO decals (never glows grey-blue in shadow!)
+  const grounding = createGroundingKit(disposables, tex.contactShadowMap);
+  const addGrime = (cx: number, cz: number, len: number, rotY: number) =>
+    grounding.addCornerGrimeRun(root, cx, cz, len, rotY, {
+      floorY: 0,
+      ceilH: H,
+      floorH: 0.44,
+      floorSpread: 0.52,
+      includeCeiling: true,
+    });
+
+  // Concrete baseboard plinth around ALL 4 perimeter walls (properly split around doorways)
+  // North wall (continuous)
+  grounding.addBaseboard(root, 0, -D * 0.5 + 0.055, W, 0.44);
+  addGrime(0, -D * 0.5 + 0.178, W - 0.35, 0);
+  // South wall (split around Parkour doorway x ∈ [2.5, 5.7])
+  grounding.addBaseboard(root, -4.75, D * 0.5 - 0.055, 14.5, 0.44);
+  addGrime(-4.75, D * 0.5 - 0.178, 14.5, Math.PI);
+  grounding.addBaseboard(root, 8.85, D * 0.5 - 0.055, 6.3, 0.44);
+  addGrime(8.85, D * 0.5 - 0.178, 6.3, Math.PI);
+  // West wall (continuous, trimmed inside N/S baseboards to avoid corner top-face z-fighting)
+  grounding.addBaseboard(root, -W * 0.5 + 0.055, 0, 0.44, D - 0.55);
+  addGrime(-W * 0.5 + 0.178, 0, D - 0.35, Math.PI / 2);
+  // East wall (split around Shooting Range doorway z ∈ [-7.4, -3.8], trimmed inside N/S baseboards)
+  grounding.addBaseboard(root, W * 0.5 - 0.055, -8.0625, 0.44, 1.325);
+  addGrime(W * 0.5 - 0.178, -8.2, 1.6, -Math.PI / 2);
+  grounding.addBaseboard(root, W * 0.5 - 0.055, 2.4625, 0.44, 12.525);
+  addGrime(W * 0.5 - 0.178, 2.6, 12.8, -Math.PI / 2);
 
   // Ceiling concrete structural I-beams (1:1 world-space UVs — zero horizontal barcode stretching!)
   for (const bz of [-6, -3, 0, 3, 6]) {
@@ -886,7 +927,7 @@ export function buildHideoutScene(tex: TextureLibrary, physics: BunkerPhysics): 
     root.add(beam);
   }
 
-  // 4 reinforced concrete columns with yellow/black hazard stripes
+  // 4 reinforced concrete columns with stepped plinth bases, ceiling capitals, damp grime collars & yellow/black hazard bands
   const pillarPositions: [number, number][] = [
     [-4.1, -3.0],
     [4.1, -3.0],
@@ -901,8 +942,16 @@ export function buildHideoutScene(tex: TextureLibrary, physics: BunkerPhysics): 
     col.castShadow = true;
     col.receiveShadow = true;
     pGroup.add(col);
-    // Soft contact shadow grounded under each reinforced concrete pillar
-    addContactShadow(pGroup, tex, 0, 0, 1.38, 1.38, 0.58);
+    grounding.addMonolithicPillarCollars(pGroup, 0, 0, 0.58, 0.58, 0, H, pillarMat, {
+      collarHeight: 0.12,
+      stepHeight: 0.055,
+      baseExpand: 0.1,
+      stepExpand: 0.04,
+      capitalHeight: 0.12,
+      skirtHeight: 0.34,
+      shadowScale: 1.52 / 0.58,
+      shadowOpacity: 0.72,
+    });
     // Subtle worn lower hazard band (chipped Soviet paint, not oversized cartoon yellow cuff)
     const hazBand = new THREE.Mesh(new THREE.BoxGeometry(0.596, 0.28, 0.596), hazardMat);
     hazBand.position.y = 0.56;
@@ -911,10 +960,11 @@ export function buildHideoutScene(tex: TextureLibrary, physics: BunkerPhysics): 
     const conduit = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.025, H, 8), darkIronMat);
     conduit.position.set(0.32, H * 0.5, 0.16);
     conduit.castShadow = true;
+    conduit.receiveShadow = true;
     pGroup.add(conduit);
     pGroup.position.set(px, 0, pz);
     root.add(pGroup);
-    physics.addStaticBox(`pillar_${i}`, px, pz, 0.58, 0.58, H);
+    physics.addStaticBox(`pillar_${i}`, px, pz, 0.62, 0.62, H);
   }
   root.add(physics.debugGroup);
 
@@ -930,6 +980,7 @@ export function buildHideoutScene(tex: TextureLibrary, physics: BunkerPhysics): 
     pipe.rotation.z = Math.PI / 2;
     pipe.position.set(0, pc.y, pc.z);
     pipe.castShadow = true;
+    pipe.receiveShadow = true;
     root.add(pipe);
   }
   // Red valve wheels on the front pillar pipe
@@ -1114,36 +1165,22 @@ export function buildHideoutScene(tex: TextureLibrary, physics: BunkerPhysics): 
       isHero: castShadow,
     });
 
-    // Physically positioned OUTSIDE the wall opening & bars so the actual window bars, mullion,
-    // wall cutout, Stash shelf posts, planks, crates & ceiling beams cast REAL shadows in the volumetric rays!
-    const baseSpotI = castShadow ? 88 : 54;
-    const winSpot = new THREE.SpotLight(0xfffbf4, baseSpotI, 24, Math.PI / 2.65, 0.16, 1.85);
-    winSpot.position.set(0, 0.58, -1.05);
-    const winTarget = new THREE.Object3D();
-    winTarget.position.set(0, -2.75, 5.4);
-    wg.add(winTarget);
-    winSpot.target = winTarget;
-    winSpot.castShadow = true;
-    const shadowSize = castShadow ? 1024 : 512;
-    winSpot.shadow.mapSize.set(shadowSize, shadowSize);
-    winSpot.shadow.camera.near = 0.38;
-    winSpot.shadow.camera.far = 24;
-    winSpot.shadow.radius = 2.0;
-    winSpot.shadow.bias = -0.00055;
-    winSpot.shadow.normalBias = 0.022;
-    wg.add(winSpot);
-
-    // Local skylight bounce positioned deeper & lower inside the room so it never blows out the window wall or ceiling beams
-    const winBounce = new THREE.PointLight(0xdce8f2, 2.2, 7.2, 2.0);
-    winBounce.position.set(0, -0.45, 1.45);
+    // Subtle ambient skylight bounce right inside the recessed sill so even shaded windows
+    // gently bleed cool sky color without looking like separate bright lamp hotspots
+    const baseBounceI = 0.85;
+    const winBounce = new THREE.PointLight(0xdce8f2, baseBounceI, 6.5, 2.0);
+    winBounce.position.set(0, -0.25, 0.9);
     wg.add(winBounce);
 
+    const outwardNormal = new THREE.Vector3(0, 0, -1)
+      .applyAxisAngle(new THREE.Vector3(0, 1, 0), rotY)
+      .normalize();
+
     daylightWindows.push({
-      spot: winSpot,
-      baseSpotIntensity: baseSpotI,
+      anchor: wg,
       bounce: winBounce,
-      baseBounceIntensity: 2.2,
-      target: winTarget,
+      baseBounceIntensity: baseBounceI,
+      outwardNormal,
     });
 
     wg.position.set(x, y, z);
@@ -1182,6 +1219,29 @@ export function buildHideoutScene(tex: TextureLibrary, physics: BunkerPhysics): 
   buildCellarWindow(6.0, 2.75, -8.81, 0, 2.25, 1.08, true);
   buildCellarWindow(-11.81, 2.75, -2.5, Math.PI / 2, 2.15, 1.04, true);
   buildCellarWindow(-11.81, 2.75, 1.6, Math.PI / 2, 1.95, 1.0, false);
+
+  // ONE single global DirectionalLight sun covering ALL 3 Hideout rooms (Basement + Shooting Range + Parkour Wing):
+  // strictly parallel sunlight rays from the exact skybox sunDir, ZERO separate fake room suns!
+  // Combined bounds: x ∈ [-12, 31], z ∈ [-9, 26.8], y ∈ [0, 5.1] → center (9.5, 1.5, 8.9), half-extent ~29m
+  const baseSunIntensity = 3.2;
+  const sunLight = new THREE.DirectionalLight(0xfffbf4, baseSunIntensity);
+  const sunTarget = new THREE.Object3D();
+  sunTarget.position.set(9.5, 1.5, 8.9);
+  root.add(sunTarget);
+  sunLight.target = sunTarget;
+  sunLight.position.copy(sunTarget.position).addScaledVector(new THREE.Vector3(-0.32, 0.42, -0.85).normalize(), 60);
+  sunLight.castShadow = true;
+  sunLight.shadow.mapSize.set(4096, 4096);
+  sunLight.shadow.camera.left = -29;
+  sunLight.shadow.camera.right = 29;
+  sunLight.shadow.camera.top = 29;
+  sunLight.shadow.camera.bottom = -29;
+  sunLight.shadow.camera.near = 10;
+  sunLight.shadow.camera.far = 115;
+  sunLight.shadow.bias = -0.00014;
+  sunLight.shadow.normalBias = 0.015;
+  sunLight.shadow.radius = 1.4;
+  root.add(sunLight);
 
   // Real 3D post-Soviet outdoor courtyard & dynamic sky visible through all 4 windows
   const exterior = buildExteriorCourtyard(exteriorWells);
@@ -1662,6 +1722,12 @@ export function buildHideoutScene(tex: TextureLibrary, physics: BunkerPhysics): 
       leg.position.set(lx, 0.44, lz);
       leg.castShadow = true;
       wbL1.add(leg);
+      // Steel foot-plate flange + tight local contact shadow grounding each workbench leg
+      const foot = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.025, 0.14), darkIronMat);
+      foot.position.set(lx, 0.0125, lz);
+      foot.receiveShadow = true;
+      wbL1.add(foot);
+      addContactShadow(wbL1, tex, lx, lz, 0.46, 0.46, 0.68);
     }
   }
   const vise = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.16, 0.24), gunmetalMat);
@@ -1980,7 +2046,7 @@ export function buildHideoutScene(tex: TextureLibrary, physics: BunkerPhysics): 
     bakeliteMat,
     hazardMat,
     rubberDarkMat,
-  });
+  }, grounding);
   root.add(shootingRange.root);
   shootableWalls.push(...shootingRange.shootables);
   interactables.push(...shootingRange.interactables);
@@ -2011,7 +2077,7 @@ export function buildHideoutScene(tex: TextureLibrary, physics: BunkerPhysics): 
     hazardMat,
     rubberDarkMat,
     redValveMat,
-  });
+  }, grounding);
   root.add(parkourCourse.root);
   shootableWalls.push(...parkourCourse.shootables);
 
@@ -2041,6 +2107,8 @@ export function buildHideoutScene(tex: TextureLibrary, physics: BunkerPhysics): 
       sound,
       position,
       euler,
+      contactShadowTex: tex.contactShadowMap,
+      shadowParent: root,
     });
   };
 
@@ -2249,6 +2317,9 @@ export function buildHideoutScene(tex: TextureLibrary, physics: BunkerPhysics): 
     heaterGlow,
     windowGlassMat,
     exterior,
+    sunLight,
+    sunTarget,
+    baseSunIntensity,
     daylightWindows,
     giBounceLights,
     applyStationLevels,

@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { createFactoryTextures, FactoryTextureSet } from './factoryTextures';
+import { createGroundingKit } from './grounding';
 import { BunkerPhysics } from './physics';
 import { TextureLibrary } from './textures';
 import { FACTORY_EXTRACTS, FACTORY_LEVELS, FACTORY_SPAWNS, FACTORY_WORLD } from './factoryData';
@@ -18,6 +19,7 @@ export interface BuiltFactoryMap {
     spotIntensityScale: number,
     sunOffsetX: number,
     sunReachZ: number,
+    sunDir?: THREE.Vector3,
   ) => void;
   update: (elapsed: number, dt: number) => void;
   setTexturePack: (pack: 'modernarch' | 'procedural') => void;
@@ -108,6 +110,7 @@ export function buildFactoryMap(
     disposables.push(item);
     return item;
   };
+  const grounding = createGroundingKit(disposables, textures.contactShadowMap);
 
   // Dedicated high-authenticity Soviet industrial textures (ModernArch 128x PBR with procedural fallback)
   const ftex: FactoryTextureSet | null = renderer ? createFactoryTextures(renderer, initialPack) : null;
@@ -472,6 +475,7 @@ export function buildFactoryMap(
       }
     }
     root.add(grp);
+    grounding.addSquareShadow(root, x, z, 1.55, 1.38, 0.56, floorY);
     if (tiers >= 2) {
       physics.addStaticBox(`pal_${x.toFixed(1)}_${z.toFixed(1)}`, x, z, 1.2, 1.0, tiers * 0.14, floorY + tiers * 0.07, rotY);
     }
@@ -492,6 +496,7 @@ export function buildFactoryMap(
     core.rotation.z = Math.PI / 2;
     g.add(fl1, fl2, core);
     root.add(g);
+    grounding.addRoundShadow(root, x, z, 1.45, radius * 2.45, 0.62, floorY);
     physics.addStaticBox(`reel_${x.toFixed(1)}_${z.toFixed(1)}`, x, z, 0.85, radius * 1.9, radius * 1.95, floorY + radius);
   };
 
@@ -513,6 +518,7 @@ export function buildFactoryMap(
     root.add(g);
     const w = Math.abs(Math.sin(rotY)) > 0.5 ? 0.55 : len;
     const d = Math.abs(Math.sin(rotY)) > 0.5 ? len : 0.55;
+    grounding.addSquareShadow(root, x, z, w + 0.45, d + 0.45, 0.64, floorY);
     physics.addStaticBox(`sb_${x.toFixed(1)}_${z.toFixed(1)}`, x, z, w, d, 0.88, floorY + 0.44);
   };
 
@@ -598,6 +604,7 @@ export function buildFactoryMap(
     root.add(g);
     const w = Math.abs(Math.sin(rotY)) > 0.5 ? 0.66 : 1.96;
     const d = Math.abs(Math.sin(rotY)) > 0.5 ? 1.96 : 0.66;
+    grounding.addSquareShadow(root, x, z, w + 0.55, d + 0.55, 0.62, floorY);
     physics.addStaticBox(id, x, z, w, d, 2.05, floorY + 1.025);
   };
 
@@ -617,6 +624,7 @@ export function buildFactoryMap(
       g.add(led);
     }
     root.add(g);
+    grounding.addSquareShadow(root, x, z, 1.32, 1.22, 0.68, floorY);
     physics.addStaticBox(id, x, z, 0.84, 0.74, 2.1, floorY + 1.05, rotY);
   };
 
@@ -653,6 +661,44 @@ export function buildFactoryMap(
   addBox('f_wall_w', -41.9, ROOF * 0.5, 0, 0.45, ROOF, 68, dadoWallMat, { castShadow: false });
   addBox('f_wall_e', 41.9, ROOF * 0.5, 0, 0.45, ROOF, 68, dadoWallMat, { castShadow: false });
 
+  // Perimeter pure-black alphaMap grime seams along ground-floor hall walls (matches Hideout basement)
+  grounding.addCornerGrimeRun(root, 0, -33.66, 83.2, 0, {
+    floorY: G,
+    ceilH: ROOF - G,
+    floorH: 0.9,
+    floorSpread: 1.1,
+    baseboardOffset: 0,
+    includeCeiling: true,
+    ceilingH: 0.65,
+  });
+  grounding.addCornerGrimeRun(root, 0, 33.66, 83.2, Math.PI, {
+    floorY: G,
+    ceilH: ROOF - G,
+    floorH: 0.9,
+    floorSpread: 1.1,
+    baseboardOffset: 0,
+    includeCeiling: true,
+    ceilingH: 0.65,
+  });
+  grounding.addCornerGrimeRun(root, -41.66, 0, 67.2, Math.PI / 2, {
+    floorY: G,
+    ceilH: ROOF - G,
+    floorH: 0.9,
+    floorSpread: 1.1,
+    baseboardOffset: 0,
+    includeCeiling: true,
+    ceilingH: 0.65,
+  });
+  grounding.addCornerGrimeRun(root, 41.66, 0, 67.2, -Math.PI / 2, {
+    floorY: G,
+    ceilH: ROOF - G,
+    floorH: 0.9,
+    floorSpread: 1.1,
+    baseboardOffset: 0,
+    includeCeiling: true,
+    ceilingH: 0.65,
+  });
+
   // Exterior stencil signage inside main hall
   addSign('ЦЕХ № 16', 'CHEMICAL PLANT NO. 16 · FACTORY', -2.0, G + 10.2, -33.55, 0, '#2a241f', '#e5bc66');
 
@@ -671,6 +717,11 @@ export function buildFactoryMap(
   addBox('tun_e', 20.0, 1.65, 3.0, 0.45, 3.3, 46.0, wallBrickMat, { castShadow: false });
   addBox('tun_n', -4.0, 1.65, -20.0, 48.4, 3.3, 0.45, wallBrickMat, { castShadow: false });
   addBox('tun_s', -4.0, 1.65, 26.0, 48.4, 3.3, 0.45, wallBrickMat, { castShadow: false });
+  // Underground tunnel wall-floor/ceiling grime seams
+  grounding.addCornerGrimeRun(root, -27.76, 3.0, 45.4, Math.PI / 2, { floorY: T, ceilH: 3.3, floorH: 0.56, floorSpread: 0.65, baseboardOffset: 0, includeCeiling: true });
+  grounding.addCornerGrimeRun(root, 19.76, 3.0, 45.4, -Math.PI / 2, { floorY: T, ceilH: 3.3, floorH: 0.56, floorSpread: 0.65, baseboardOffset: 0, includeCeiling: true });
+  grounding.addCornerGrimeRun(root, -4.0, -19.76, 47.6, 0, { floorY: T, ceilH: 3.3, floorH: 0.56, floorSpread: 0.65, baseboardOffset: 0, includeCeiling: true });
+  grounding.addCornerGrimeRun(root, -4.0, 25.76, 47.6, Math.PI, { floorY: T, ceilH: 3.3, floorH: 0.56, floorSpread: 0.65, baseboardOffset: 0, includeCeiling: true });
 
   // Enclosed underground rooms (Camera Bunker Control, Valve Room, Cellars Storage)
   // 1) Camera Bunker Control Room (x ∈ [-27.8, -19.5], z ∈ [-6.8, 0.8])
@@ -830,22 +881,33 @@ export function buildFactoryMap(
       new THREE.MeshBasicMaterial({
         color: 0xffe4b8,
         transparent: true,
-        opacity: 0.058,
+        opacity: 0.036,
         depthWrite: false,
         blending: THREE.AdditiveBlending,
         side: THREE.DoubleSide,
       }),
     );
-    const shaft = new THREE.Mesh(track(new THREE.CylinderGeometry(2.4, 6.2, 13.2, 14, 1, true)), shaftMat);
+    const shaft = new THREE.Mesh(track(new THREE.CylinderGeometry(2.3, 5.1, 13.4, 14, 1, true)), shaftMat);
     shaft.position.set(-4, (ROOF + G) * 0.5, sz);
     root.add(shaft);
     skylightSpots.push({ spot, target, base: 225, shaft, shaftMat, baseX: -4, baseZ: sz });
   }
 
-  // Concrete structural columns (iconic twin factory hall bays)
+  // Concrete structural columns with monolithic stepped bases, ceiling capitals, grime skirts & rounded-square SDF shadows
   for (const cz of [-24, -12, 0, 12, 24]) {
     for (const cx of [-25, -8, 9]) {
       addBox(`col_${cx}_${cz}`, cx, (G + ROOF) * 0.5, cz, 0.95, ROOF - G, 0.95, concreteWallMat);
+      grounding.addMonolithicPillarCollars(root, cx, cz, 0.95, 0.95, G, ROOF - G, concreteWallMat, {
+        collarHeight: 0.24,
+        stepHeight: 0.11,
+        baseExpand: 0.24,
+        stepExpand: 0.1,
+        capitalHeight: 0.28,
+        skirtHeight: 0.68,
+        shadowScale: 2.45,
+        shadowOpacity: 0.72,
+        castShadow: !isSoftwareGl,
+      });
     }
   }
 
@@ -928,6 +990,7 @@ export function buildFactoryMap(
     beacon.position.set(0, 2.44, -0.45);
     g.add(beacon);
     root.add(g);
+    grounding.addSquareShadow(root, x, z, 2.35, 3.35, 0.68, G);
     shootableWalls.push(ch);
     physics.addStaticBox(id, x, z, 1.4, 2.4, 2.35, G + 1.18, rotY);
   };
@@ -1028,6 +1091,7 @@ export function buildFactoryMap(
       grp.add(h);
     }
     root.add(grp);
+    grounding.addRoundShadow(root, cx, cz, radius * 2.55, radius * 2.55, 0.72, G);
     physics.addStaticCylinder(id, cx, G + (height + 1.0) * 0.5, cz, radius, height + 1.0);
   };
 
@@ -1038,6 +1102,7 @@ export function buildFactoryMap(
   boiler.rotation.x = Math.PI / 2;
   boiler.position.set(-26.0, G + 1.55, 6.0);
   root.add(boiler);
+  grounding.addSquareShadow(root, -26.0, 6.0, 3.2, 6.2, 0.66, G);
   shootableWalls.push(boiler);
   physics.addStaticBox('boiler_w', -26.0, 6.0, 2.35, 5.4, 2.6, G + 1.3);
   addValveWheel(-24.8, G + 1.55, 6.0, 0, Math.PI / 2);
@@ -1049,9 +1114,11 @@ export function buildFactoryMap(
   const shackX = -26.0;
   const shackZ = -1.5;
   addBox('shack_deck', shackX, F2 - 0.14, shackZ, 6.2, 0.28, 5.4, grateMat);
-  // 4 H-beam legs down to ground floor
+  // 4 H-beam legs down to ground floor with base plates & contact shadows
   for (const [lx, lz] of [[-2.8, -2.4], [2.8, -2.4], [-2.8, 2.4], [2.8, 2.4]]) {
     addBox(`shack_leg_${lx}_${lz}`, shackX + lx, (G + F2) * 0.5, shackZ + lz, 0.28, F2 - G, 0.28, darkSteelMat);
+    addBox(`shack_foot_${lx}_${lz}`, shackX + lx, G + 0.03, shackZ + lz, 0.48, 0.06, 0.48, darkSteelMat, { collide: false, shoot: false, castShadow: false });
+    grounding.addSquareShadow(root, shackX + lx, shackZ + lz, 1.05, 1.05, 0.68, G);
   }
   // Red corrugated metal cabin walls (4-wall room with real framed East doorway)
   addBox('shack_w', shackX - 2.9, F2 + 1.35, shackZ, 0.22, 2.7, 5.2, redCorrMat);
@@ -1536,6 +1603,9 @@ export function buildFactoryMap(
       mass,
       sound,
       position: [x, yFloor + h * 0.5 + 0.02, z],
+      contactShadowTex: grounding.roundShadowTex,
+      shadowParent: root,
+      shadowFloorY: yFloor,
     });
   };
   const addDynDrum = (id: string, x: number, yFloor: number, z: number, color: number) => {
@@ -1552,6 +1622,9 @@ export function buildFactoryMap(
       mass: 16,
       sound: 'metal',
       position: [x, yFloor + 0.46, z],
+      contactShadowTex: grounding.roundShadowTex,
+      shadowParent: root,
+      shadowFloorY: yFloor,
     });
   };
 
@@ -1625,23 +1698,31 @@ export function buildFactoryMap(
     spotIntensityScale: number,
     sunOffsetX: number,
     sunReachZ: number,
+    sunDir?: THREE.Vector3,
   ) => {
     skylightGlassMat.color.copy(skyColor);
     skylightGlassMat.emissive.copy(skyColor);
     skylightGlassMat.emissiveIntensity = Math.max(0.18, windowEmissiveIntensity * 1.15);
     hemi.color.copy(skyColor).lerp(new THREE.Color(0x28303b), 0.35);
     hemi.intensity = 0.14 + Math.min(1, spotIntensityScale) * 0.44;
-    const shiftX = THREE.MathUtils.clamp(sunOffsetX * 1.4, -10, 10);
-    const shiftZ = THREE.MathUtils.clamp(sunReachZ * 0.85, -8, 8);
+    // Drive all 4 skylight shafts from one coherent distant solar vector so rays stay parallel
+    const dropY = ROOF - G;
+    const shiftX = sunDir
+      ? THREE.MathUtils.clamp((-sunDir.x / Math.max(0.28, sunDir.y)) * dropY * 0.42, -9.5, 9.5)
+      : THREE.MathUtils.clamp(sunOffsetX * 1.4, -9.5, 9.5);
+    const shiftZ = sunDir
+      ? THREE.MathUtils.clamp((-sunDir.z / Math.max(0.28, sunDir.y)) * dropY * 0.42, -7.5, 7.5)
+      : THREE.MathUtils.clamp(sunReachZ * 0.85, -7.5, 7.5);
+    const tiltZ = Math.atan2(shiftX, dropY);
+    const tiltX = -Math.atan2(shiftZ, dropY);
     for (const s of skylightSpots) {
       s.spot.color.copy(spotColor);
       s.spot.intensity = s.base * Math.max(0.08, spotIntensityScale);
       s.target.position.set(s.baseX + shiftX, G, s.baseZ + shiftZ);
       s.shaftMat.color.copy(spotColor);
-      s.shaftMat.opacity = THREE.MathUtils.clamp(spotIntensityScale * 0.06, 0.008, 0.075);
-      s.shaft.position.set(s.baseX + shiftX * 0.42, (ROOF + G) * 0.5, s.baseZ + shiftZ * 0.42);
-      s.shaft.rotation.z = -shiftX * 0.04;
-      s.shaft.rotation.x = shiftZ * 0.04;
+      s.shaftMat.opacity = THREE.MathUtils.clamp(spotIntensityScale * 0.038, 0.004, 0.048);
+      s.shaft.position.set(s.baseX + shiftX * 0.5, (ROOF + G) * 0.5, s.baseZ + shiftZ * 0.5);
+      s.shaft.rotation.set(tiltX, 0, tiltZ);
     }
   };
 

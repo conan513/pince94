@@ -2,6 +2,8 @@ import * as CANNON from 'cannon-es';
 import * as THREE from 'three';
 import { PropMaterialSound } from './types';
 
+const _shadowBox = new THREE.Box3();
+
 export type ColliderShapeSpec =
   | {
       kind: 'box';
@@ -33,6 +35,11 @@ export interface DynamicProp {
   defaultPos: THREE.Vector3;
   defaultQuat: THREE.Quaternion;
   debugMesh?: THREE.Object3D;
+  shadowMesh?: THREE.Mesh;
+  shadowMat?: THREE.MeshBasicMaterial;
+  shadowFloorY?: number;
+  baseFootprintX?: number;
+  baseFootprintZ?: number;
 }
 
 export interface StaticBodyRecord {
@@ -118,7 +125,7 @@ function buildDebugObjectForShape(spec: ColliderShapeSpec, color: number): THREE
 }
 
 export class BunkerPhysics {
-  public readonly mode: 'hideout' | 'factory';
+  public readonly mode: 'hideout' | 'factory' | 'unrecord';
   public readonly bounds: PhysicsRoomBounds;
 
   public readonly world: CANNON.World;
@@ -133,7 +140,7 @@ export class BunkerPhysics {
   private accumulator = 0;
   private debugVisible = false;
 
-  constructor(mode: 'hideout' | 'factory' = 'hideout') {
+  constructor(mode: 'hideout' | 'factory' | 'unrecord' = 'hideout') {
     this.mode = mode;
     this.bounds =
       mode === 'factory'
@@ -144,13 +151,21 @@ export class BunkerPhysics {
             maxZ: 33.8,
             ceilingY: 17.0,
           }
-        : {
-            minX: -11.82,
-            maxX: 11.82,
-            minZ: -8.82,
-            maxZ: 8.82,
-            ceilingY: 3.78,
-          };
+        : mode === 'unrecord'
+          ? {
+              minX: -24.0,
+              maxX: 24.0,
+              minZ: -5.2,
+              maxZ: 28.0,
+              ceilingY: 18.0,
+            }
+          : {
+              minX: -11.82,
+              maxX: 11.82,
+              minZ: -8.82,
+              maxZ: 8.82,
+              ceilingY: 3.78,
+            };
     this.world = new CANNON.World({
       gravity: new CANNON.Vec3(0, -9.82, 0),
     });
@@ -244,8 +259,8 @@ export class BunkerPhysics {
     };
 
     addPlane([0, 0, 0], [-Math.PI / 2, 0, 0]);
-    if (this.mode === 'factory') {
-      // Factory outer containment shell (North, South, West, East) around Underground + Main Hall
+    if (this.mode === 'factory' || this.mode === 'unrecord') {
+      // Outer containment shell (North, South, West, East)
       addPlane([0, 0, this.bounds.minZ], [0, 0, 0]);
       addPlane([0, 0, this.bounds.maxZ], [0, Math.PI, 0]);
       addPlane([this.bounds.minX, 0, 0], [0, Math.PI / 2, 0]);
@@ -507,6 +522,9 @@ export class BunkerPhysics {
     euler?: [number, number, number];
     linearDamping?: number;
     angularDamping?: number;
+    contactShadowTex?: THREE.Texture;
+    shadowParent?: THREE.Object3D;
+    shadowFloorY?: number;
   }): DynamicProp {
     const body = new CANNON.Body({
       mass: params.mass,
@@ -558,6 +576,30 @@ export class BunkerPhysics {
       debugMesh: debugContainer,
     };
 
+    // Dynamic ground-projected contact shadow so rolling barrels, tipped crates & props stay physically grounded!
+    if (params.contactShadowTex && params.shadowParent) {
+      const sGeo = new THREE.PlaneGeometry(1, 1);
+      const sMat = new THREE.MeshBasicMaterial({
+        color: 0x000000,
+        alphaMap: params.contactShadowTex,
+        transparent: true,
+        opacity: 0.62,
+        depthWrite: false,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+        polygonOffsetUnits: -1,
+      });
+      const sMesh = new THREE.Mesh(sGeo, sMat);
+      sMesh.rotation.x = -Math.PI / 2;
+      const baseFloorY = params.shadowFloorY ?? 0;
+      sMesh.position.set(params.position[0], baseFloorY + 0.009, params.position[2]);
+      sMesh.renderOrder = 1;
+      params.shadowParent.add(sMesh);
+      record.shadowMesh = sMesh;
+      record.shadowMat = sMat;
+      record.shadowFloorY = baseFloorY;
+    }
+
     body.addEventListener('collide', (ev: { contact: CANNON.ContactEquation }) => {
       const impact = Math.abs(ev.contact.getImpactVelocityAlongNormal());
       if (impact < 0.75) return;
@@ -598,6 +640,24 @@ export class BunkerPhysics {
       p.debugMesh.position.copy(p.mesh.position);
       p.debugMesh.quaternion.copy(p.mesh.quaternion);
     }
+    if (p.shadowMesh && p.shadowMat) {
+      // Update world AABB cheaply so tipped/rolled barrels stretch their floor shadow accurately
+      _shadowBox.setFromObject(p.mesh);
+      const baseFloorY = p.shadowFloorY ?? 0;
+      const sizeX = Math.max(0.24, _shadowBox.max.x - _shadowBox.min.x);
+      const sizeZ = Math.max(0.24, _shadowBox.max.z - _shadowBox.min.z);
+      const gapY = Math.max(0, _shadowBox.min.y - baseFloorY);
+      const heightFade = Math.max(0, 1 - gapY / 1.45);
+      const spread = 1.42 + gapY * 0.45;
+      p.shadowMesh.position.set(
+        (_shadowBox.min.x + _shadowBox.max.x) * 0.5,
+        baseFloorY + 0.009,
+        (_shadowBox.min.z + _shadowBox.max.z) * 0.5,
+      );
+      p.shadowMesh.scale.set(sizeX * spread, sizeZ * spread, 1);
+      p.shadowMat.opacity = 0.62 * heightFade * heightFade;
+      p.shadowMesh.visible = heightFade > 0.02;
+    }
   }
 
   public resolvePlayerPosition(
@@ -606,7 +666,7 @@ export class BunkerPhysics {
     playerHeight: number,
     playerVel: THREE.Vector3,
   ): void {
-    if (this.mode === 'factory') {
+    if (this.mode === 'factory' || this.mode === 'unrecord') {
       if (pos.x < this.bounds.minX + radius) {
         pos.x = this.bounds.minX + radius;
         playerVel.x = Math.max(0, playerVel.x);
@@ -682,7 +742,7 @@ export class BunkerPhysics {
     }
 
     const playerFeetY = pos.y - playerHeight;
-    const stepClear = this.mode === 'factory' ? 0.34 : 0.1;
+    const stepClear = this.mode === 'factory' ? 0.34 : this.mode === 'unrecord' ? 0.25 : 0.1;
     for (let i = 0; i < this.staticRecords.length; i++) {
       const c = this.staticRecords[i];
       if (!c.active) continue;
@@ -756,7 +816,12 @@ export class BunkerPhysics {
    * (used to stop standing up inside low slide-under ducts).
    */
   public ceilingClearanceAt(x: number, z: number, feetY: number, radius: number): number {
-    let minCeil = this.mode === 'factory' ? this.bounds.ceilingY : z > 9.05 ? 5.02 : this.bounds.ceilingY;
+    let minCeil =
+      this.mode === 'factory' || this.mode === 'unrecord'
+        ? this.bounds.ceilingY
+        : z > 9.05
+          ? 5.02
+          : this.bounds.ceilingY;
     const headR = radius * 0.72;
     for (let i = 0; i < this.staticRecords.length; i++) {
       const c = this.staticRecords[i];
@@ -1017,5 +1082,12 @@ export class BunkerPhysics {
         m.dispose();
       }
     });
+    for (const p of this.props) {
+      if (p.shadowMesh) {
+        p.shadowMesh.geometry.dispose();
+        p.shadowMesh.removeFromParent();
+      }
+      if (p.shadowMat) p.shadowMat.dispose();
+    }
   }
 }

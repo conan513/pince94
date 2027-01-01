@@ -38,6 +38,7 @@ export interface TimeOfDayState {
   lampBoost: number;
   sunOffsetX: number;
   sunReachZ: number;
+  sunDir: THREE.Vector3;
 }
 
 interface Keyframe {
@@ -270,6 +271,7 @@ export function createTimeOfDayState(): TimeOfDayState {
     lampBoost: 1.0,
     sunOffsetX: 0,
     sunReachZ: 5.4,
+    sunDir: new THREE.Vector3(-0.32, 0.42, -0.85).normalize(),
   };
 }
 
@@ -324,6 +326,16 @@ export function evaluateTimeOfDay(hourRaw: number, out: TimeOfDayState): TimeOfD
   const dayFactor = THREE.MathUtils.clamp((out.sunElevationDeg + 6) / 56, 0, 1);
   out.sunOffsetX = -Math.sin(hourAngle) * 2.15;
   out.sunReachZ = THREE.MathUtils.lerp(7.2, 4.1, dayFactor);
+
+  // Unified global sun direction vector (pointing TOWARD the sun in the sky)
+  // Clamped elevation (0.16..0.56) keeps midday rays raking dramatically through the half-sunken cellar windows
+  const azRad = THREE.MathUtils.degToRad(out.sunAzimuthDeg + 180);
+  const sunElRad = THREE.MathUtils.degToRad(Math.max(-15, out.sunElevationDeg));
+  const cosEl = Math.cos(sunElRad);
+  const sy = THREE.MathUtils.clamp(Math.sin(sunElRad), 0.16, 0.56);
+  out.sunDir
+    .set(Math.sin(azRad) * cosEl, sy, Math.cos(azRad) * cosEl * -0.55 - 0.55)
+    .normalize();
 
   return out;
 }

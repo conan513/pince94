@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { createGroundingKit, GroundingKit } from './grounding';
 import { BunkerPhysics } from './physics';
 import { applyWallBoxUVs, TextureLibrary } from './textures';
 import { RangeHudStats } from './types';
@@ -40,6 +41,12 @@ export interface ShootingRangeHandle {
     nowSec?: number,
   ) => { label: string; points: number; isMetal: boolean; isGong: boolean };
   resetTargets: () => void;
+  setDaylight: (
+    skyColor: THREE.Color,
+    emissiveIntensity: number,
+    sunDir?: THREE.Vector3,
+    spotScale?: number,
+  ) => void;
   update: (dt: number, nowSec: number, genLevel: number, rangeLevel: number) => void;
   isInsideRange: (pos: THREE.Vector3) => boolean;
   dispose: () => void;
@@ -112,6 +119,7 @@ export function buildShootingRange(
     hazardMat: THREE.Material;
     rubberDarkMat: THREE.Material;
   },
+  sharedGrounding?: GroundingKit,
 ): ShootingRangeHandle {
   const root = new THREE.Group();
   const levelGroups: [THREE.Group, THREE.Group, THREE.Group] = [
@@ -126,6 +134,7 @@ export function buildShootingRange(
     disposables.push(d);
     return d;
   };
+  const grounding = sharedGrounding ?? createGroundingKit(disposables, tex.contactShadowMap);
 
   const interactables: THREE.Object3D[] = [];
   const shootables: THREE.Object3D[] = [];
@@ -160,17 +169,105 @@ export function buildShootingRange(
   rangeCeil.rotation.x = Math.PI / 2;
   rangeCeil.position.set(midX, H, midZ);
   root.add(rangeCeil);
+  const rangeRoofMat = new THREE.MeshBasicMaterial({ color: 0x050506, colorWrite: false, depthWrite: false });
+  disposables.push(rangeRoofMat);
+  const rangeRoof = new THREE.Mesh(new THREE.BoxGeometry(lenX + 0.8, 0.28, widthZ + 0.8), rangeRoofMat);
+  rangeRoof.position.set(midX, H + 0.10, midZ);
+  rangeRoof.castShadow = true;
+  rangeRoof.receiveShadow = false;
+  root.add(rangeRoof);
 
-  // North, South, and East Backstop walls (1:1 world-space UVs)
-  const nWall = new THREE.Mesh(applyWallBoxUVs(new THREE.BoxGeometry(lenX + 0.4, H, 0.3), lenX + 0.4, H, 0.3, H * 0.5, 3.8, H, 0.8), sharedMats.wallMat);
-  nWall.position.set(midX, H * 0.5, zMin - 0.15);
-  nWall.receiveShadow = true;
-  root.add(nWall);
-  shootables.push(nWall);
+  // North wall segmented with 3 REAL open barred clerestory windows between ceiling baffles
+  const rngWinX = [18.9, 22.3, 25.7];
+  const rngWinW = 2.04;
+  const rngWinH = 0.78;
+  const rngWinY = 3.1;
+  const nXMin = xStart - 0.2;
+  const nXMax = xEnd + 0.2;
+  const addRangeNorthSeg = (x0: number, x1: number, y0: number, y1: number) => {
+    const wS = x1 - x0;
+    const hS = y1 - y0;
+    const m = new THREE.Mesh(
+      track(
+        applyWallBoxUVs(
+          new THREE.BoxGeometry(wS, hS, 0.3),
+          wS,
+          hS,
+          0.3,
+          (y0 + y1) * 0.5,
+          3.8,
+          H,
+          0.8 + (x0 - nXMin),
+        ),
+      ),
+      sharedMats.wallMat,
+    );
+    m.position.set((x0 + x1) * 0.5, (y0 + y1) * 0.5, zMin - 0.15);
+    m.castShadow = true;
+    m.receiveShadow = true;
+    root.add(m);
+    shootables.push(m);
+  };
+  let curX = nXMin;
+  for (const wx of rngWinX) {
+    const x0 = wx - rngWinW * 0.5;
+    const x1 = wx + rngWinW * 0.5;
+    addRangeNorthSeg(curX, x0, 0, H);
+    addRangeNorthSeg(x0, x1, 0, rngWinY - rngWinH * 0.5);
+    addRangeNorthSeg(x0, x1, rngWinY + rngWinH * 0.5, H);
+    curX = x1;
+  }
+  addRangeNorthSeg(curX, nXMax, 0, H);
   physics.addStaticBox('range_wall_n', midX, zMin - 0.15, lenX + 0.4, 0.3, H, H * 0.5);
+
+  const rangeWindowGlassMat = track(
+    new THREE.MeshStandardMaterial({
+      color: 0xdce8f4,
+      emissive: 0xdbe8f5,
+      emissiveIntensity: 0.08,
+      roughness: 0.14,
+      metalness: 0.08,
+      transparent: true,
+      opacity: 0.15,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    }),
+  );
+  const rangeRevealMat = track(
+    new THREE.MeshStandardMaterial({ color: 0x5c605c, roughness: 0.9, metalness: 0.04 }),
+  );
+  const rangeSillMat = track(
+    new THREE.MeshStandardMaterial({ color: 0x73766e, roughness: 0.78, metalness: 0.06 }),
+  );
+  const rangeWinBounces: THREE.PointLight[] = [];
+  for (const wx of rngWinX) {
+    const wg = grounding.addRealWindowOpening(root, {
+      x: wx,
+      y: rngWinY,
+      z: zMin + 0.02,
+      rotY: 0,
+      w: rngWinW,
+      h: rngWinH,
+      wallThickness: 0.3,
+      revealMat: rangeRevealMat,
+      sillMat: rangeSillMat,
+      frameMat: sharedMats.darkIronMat,
+      barMat: sharedMats.rustSteelMat,
+      glassMat: rangeWindowGlassMat,
+      barCount: 7,
+      castShadow: true,
+    });
+    const wb = new THREE.PointLight(0xdce8f2, 0.45, 5.5, 2.0);
+    wb.position.set(0, -0.22, 0.85);
+    wg.add(wb);
+    rangeWinBounces.push(wb);
+  }
+
+  // Sunlight enters strictly through these North window cutouts from the ONE global Hideout sun DirectionalLight.
 
   const sWall = new THREE.Mesh(applyWallBoxUVs(new THREE.BoxGeometry(lenX + 0.4, H, 0.3), lenX + 0.4, H, 0.3, H * 0.5, 3.8, H, 2.4), sharedMats.wallMat);
   sWall.position.set(midX, H * 0.5, zMax + 0.15);
+  sWall.castShadow = true;
   sWall.receiveShadow = true;
   root.add(sWall);
   shootables.push(sWall);
@@ -178,10 +275,59 @@ export function buildShootingRange(
 
   const backWall = new THREE.Mesh(applyWallBoxUVs(new THREE.BoxGeometry(0.35, H, widthZ + 0.4), 0.35, H, widthZ + 0.4, H * 0.5, 3.8, H, 1.5), sharedMats.wallMat);
   backWall.position.set(xEnd + 0.15, H * 0.5, midZ);
+  backWall.castShadow = true;
   backWall.receiveShadow = true;
   root.add(backWall);
   shootables.push(backWall);
   physics.addStaticBox('range_wall_e', xEnd + 0.15, midZ, 0.35, widthZ + 0.4, H, H * 0.5);
+
+  // Concrete baseboards + pure-black alphaMap wall/floor/ceiling grime seams (matches Hideout basement)
+  grounding.addBaseboard(root, midX, zMin + 0.04, lenX, 0.12, 0, 0.17, false);
+  grounding.addCornerGrimeRun(root, midX, zMin + 0.008, lenX - 0.1, 0, {
+    floorY: 0,
+    ceilH: H,
+    floorH: 0.44,
+    floorSpread: 0.48,
+    baseboardOffset: 0.1,
+    includeCeiling: true,
+    ceilingH: 0.28,
+  });
+  grounding.addBaseboard(root, midX, zMax - 0.04, lenX, 0.12, 0, 0.17, false);
+  grounding.addCornerGrimeRun(root, midX, zMax - 0.008, lenX - 0.1, Math.PI, {
+    floorY: 0,
+    ceilH: H,
+    floorH: 0.44,
+    floorSpread: 0.48,
+    baseboardOffset: 0.1,
+    includeCeiling: true,
+  });
+  grounding.addCornerGrimeRun(root, xEnd - 0.025, midZ, widthZ - 0.1, -Math.PI / 2, {
+    floorY: 0,
+    ceilH: H,
+    floorH: 0.44,
+    floorSpread: 0.56,
+    baseboardOffset: 0,
+    includeCeiling: true,
+  });
+  // West wall gallery side flanking doorway z ∈ [-7.4, -3.8]
+  grounding.addBaseboard(root, xStart + 0.04, -8.025, 0.12, 1.25, 0, 0.17, false);
+  grounding.addCornerGrimeRun(root, xStart + 0.008, -8.025, 1.25, Math.PI / 2, {
+    floorY: 0,
+    ceilH: H,
+    floorH: 0.42,
+    floorSpread: 0.42,
+    baseboardOffset: 0.1,
+    includeCeiling: true,
+  });
+  grounding.addBaseboard(root, xStart + 0.04, -3.425, 0.12, 0.75, 0, 0.17, false);
+  grounding.addCornerGrimeRun(root, xStart + 0.008, -3.425, 0.75, Math.PI / 2, {
+    floorY: 0,
+    ceilH: H,
+    floorH: 0.42,
+    floorSpread: 0.42,
+    baseboardOffset: 0.1,
+    includeCeiling: true,
+  });
 
   // Painted red/amber firing line across floor
   const lineMat = track(
@@ -246,6 +392,16 @@ export function buildShootingRange(
     root.add(baffle);
   }
 
+  // Matte painted Soviet machinery steel (eliminates harsh glare on the upper target rail, housings & trim)
+  const paintedRailMat = track(
+    new THREE.MeshStandardMaterial({
+      color: 0x353937,
+      roughness: 0.88,
+      metalness: 0.22,
+      envMapIntensity: 0.32,
+    }),
+  );
+
   // ================= 2. LIGHTING =================
   const bayLightX = [14.2, 19.5, 24.5, 29.4];
   bayLightX.forEach((lx, i) => {
@@ -253,19 +409,19 @@ export function buildShootingRange(
       new THREE.MeshStandardMaterial({
         color: 0xf4eee0,
         emissive: i === 0 ? 0xffd29a : 0xddeef5,
-        emissiveIntensity: i === 0 ? 2.0 : 1.7,
-        roughness: 0.2,
+        emissiveIntensity: i === 0 ? 1.15 : 0.95,
+        roughness: 0.35,
       }),
     );
-    const housing = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.08, 2.2), sharedMats.galvMat);
+    const housing = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.08, 2.2), paintedRailMat);
     housing.position.set(lx, H - 0.14, midZ);
     root.add(housing);
     const tube = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.05, 2.05), emMat);
     tube.position.set(lx, H - 0.2, midZ);
     root.add(tube);
 
-    const base = i === 3 ? 13.5 : 9.2;
-    const pt = new THREE.PointLight(i === 0 ? 0xffd8a8 : 0xe4eff5, base, 14, 1.7);
+    const base = i === 3 ? 7.5 : 5.2;
+    const pt = new THREE.PointLight(i === 0 ? 0xffd8a8 : 0xe4eff5, base, 14, 1.8);
     pt.position.set(lx, H - 0.38, midZ);
     root.add(pt);
     rangeLights.push({ light: pt, emissiveMat: emMat, base });
@@ -280,11 +436,19 @@ export function buildShootingRange(
   root.add(benchTop);
   physics.addStaticBox('range_bench_top', firingLineX - 0.35, midZ, 0.72, 4.9, 1.0, 0.5);
 
+  const footPlateGeo = track(new THREE.BoxGeometry(0.14, 0.024, 0.14));
   for (const dz of [-8.0, -6.5, -5.0, -3.55]) {
     const leg = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.94, 0.06), sharedMats.darkIronMat);
     leg.position.set(firingLineX - 0.35, 0.47, dz);
+    leg.castShadow = true;
     root.add(leg);
+    const foot = new THREE.Mesh(footPlateGeo, sharedMats.darkIronMat);
+    foot.position.set(firingLineX - 0.35, 0.012, dz);
+    root.add(foot);
+    grounding.addSquareShadow(root, firingLineX - 0.35, dz, 0.34, 0.34, 0.62, 0);
   }
+  // Soft elongated shadow pooling under the shooting bench
+  grounding.addSquareShadow(root, firingLineX - 0.35, midZ, 1.05, 5.15, 0.44, 0);
 
   // Acoustic firing lane dividers above bench
   for (const dz of [-6.75, -4.95]) {
@@ -306,7 +470,7 @@ export function buildShootingRange(
   root.add(ammoCrateProp);
 
   // Range control box mounted on North wall beside firing line (cycle 5/10/15m & reset targets)
-  const ctrlBox = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.46, 0.14), sharedMats.galvMat);
+  const ctrlBox = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.46, 0.14), paintedRailMat);
   ctrlBox.position.set(firingLineX - 0.2, 1.48, zMin + 0.1);
   root.add(ctrlBox);
   const btnDistMat = track(
@@ -399,6 +563,8 @@ export function buildShootingRange(
   const trapPlate = new THREE.Mesh(new THREE.BoxGeometry(0.14, 3.6, widthZ - 0.1), sharedMats.rustSteelMat);
   trapPlate.position.set(xEnd - 0.48, 1.85, midZ);
   trapPlate.rotation.z = -0.22;
+  trapPlate.castShadow = true;
+  trapPlate.receiveShadow = true;
   root.add(trapPlate);
   shootables.push(trapPlate);
 
@@ -422,12 +588,16 @@ export function buildShootingRange(
     root.add(bag);
     shootables.push(bag);
   }
+  // Continuous seam contact shadow in front of sandbag berm
+  grounding.addSquareShadow(root, xEnd - 1.25, midZ, 1.1, widthZ - 0.1, 0.62, 0);
 
   // ================= 6. TARGETS =================
   // --- A) Motorized Overhead Rail Paper Silhouette Target (Lane 1: North, movable 5/10/15m) ---
   const lane1Z = -7.55;
-  const railBeam = new THREE.Mesh(new THREE.BoxGeometry(14.0, 0.06, 0.08), sharedMats.galvMat);
+  const railBeam = new THREE.Mesh(new THREE.BoxGeometry(14.0, 0.06, 0.08), paintedRailMat);
   railBeam.position.set(22.4, 3.05, lane1Z);
+  railBeam.castShadow = true;
+  railBeam.receiveShadow = true;
   root.add(railBeam);
 
   let currentDistance: 5 | 10 | 15 = 10;
@@ -439,7 +609,7 @@ export function buildShootingRange(
   const trolleyBox = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.14, 0.22), sharedMats.darkIronMat);
   trolleyBox.position.y = 2.98;
   paperTrolley.add(trolleyBox);
-  const hanger = new THREE.Mesh(new THREE.CylinderGeometry(0.015, 0.015, 1.05, 8), sharedMats.chromeMat);
+  const hanger = new THREE.Mesh(new THREE.CylinderGeometry(0.015, 0.015, 1.05, 8), paintedRailMat);
   hanger.position.y = 2.42;
   paperTrolley.add(hanger);
 
@@ -479,7 +649,9 @@ export function buildShootingRange(
   const popperRackX = distToX(10) - 0.6;
   const popperBar = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.72, 2.35), sharedMats.darkIronMat);
   popperBar.position.set(popperRackX, 0.36, -5.85);
+  popperBar.castShadow = true;
   root.add(popperBar);
+  grounding.addSquareShadow(root, popperRackX, -5.85, 0.56, 2.75, 0.66, 0);
   physics.addStaticBox('range_popper_rack', popperRackX, -5.85, 0.25, 2.4, 0.76, 0.38);
 
   const popperZ = [-6.65, -6.12, -5.58, -5.05];
@@ -532,7 +704,12 @@ export function buildShootingRange(
   for (const dz of [-0.62, 0.62]) {
     const leg = new THREE.Mesh(new THREE.BoxGeometry(0.1, 2.25, 0.1), sharedMats.darkIronMat);
     leg.position.set(gongX, 1.125, gongZ + dz);
+    leg.castShadow = true;
     root.add(leg);
+    const foot = new THREE.Mesh(footPlateGeo, sharedMats.darkIronMat);
+    foot.position.set(gongX, 0.012, gongZ + dz);
+    root.add(foot);
+    grounding.addSquareShadow(root, gongX, gongZ + dz, 0.42, 0.42, 0.64, 0);
   }
   const gongPivot = new THREE.Group();
   gongPivot.position.set(gongX, 2.2, gongZ);
@@ -575,7 +752,7 @@ export function buildShootingRange(
   }
   // Lv 3: Overhead steel armor side-plates & tactical amber range warning beacon
   for (const wz of [zMin + 0.14, zMax - 0.14]) {
-    const steelTrim = new THREE.Mesh(new THREE.BoxGeometry(16.5, 0.28, 0.06), sharedMats.galvMat);
+    const steelTrim = new THREE.Mesh(new THREE.BoxGeometry(16.5, 0.28, 0.06), paintedRailMat);
     steelTrim.position.set(22.0, 2.5, wz);
     levelGroups[2].add(steelTrim);
   }
@@ -697,7 +874,7 @@ export function buildShootingRange(
     const mult = (genLevel === 1 ? 0.8 : genLevel === 2 ? 1.08 : 1.32) * (rangeLevel >= 2 ? 1.18 : 0.96);
     for (const rl of rangeLights) {
       rl.light.intensity = rl.base * mult;
-      rl.emissiveMat.emissiveIntensity = 1.65 * mult;
+      rl.emissiveMat.emissiveIntensity = 1.0 * mult;
     }
   };
 
@@ -718,6 +895,16 @@ export function buildShootingRange(
     getDistance: () => currentDistance,
     registerHit,
     resetTargets,
+    setDaylight(skyColor, emissiveIntensity, sunDir, spotScale = 1.0) {
+      rangeWindowGlassMat.color.copy(skyColor);
+      rangeWindowGlassMat.emissive.copy(skyColor);
+      rangeWindowGlassMat.emissiveIntensity = Math.min(0.22, emissiveIntensity * 0.12);
+      const northFacing = sunDir ? THREE.MathUtils.clamp(-sunDir.z, 0, 1) : 0.0;
+      for (const wb of rangeWinBounces) {
+        wb.color.copy(skyColor);
+        wb.intensity = 0.28 * Math.max(0.12, spotScale) * (0.5 + 0.55 * northFacing);
+      }
+    },
     update,
     isInsideRange,
     dispose() {

@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { createGroundingKit, GroundingKit } from './grounding';
 import { BunkerPhysics } from './physics';
 import { applyWallBoxUVs, TextureLibrary } from './textures';
 
@@ -33,7 +34,12 @@ export interface ParkourCourseHandle {
   finishPadBounds: { minX: number; maxX: number; minZ: number; maxZ: number };
   isInsideCourse: (pos: THREE.Vector3) => boolean;
   setActiveCheckpoint: (nextCheckpointIndex: number, running: boolean) => void;
-  setDaylight: (skyColor: THREE.Color, emissiveIntensity: number, spotColor: THREE.Color, spotScale: number) => void;
+  setDaylight: (
+    skyColor: THREE.Color,
+    emissiveIntensity: number,
+    sunDir?: THREE.Vector3,
+    spotScale?: number,
+  ) => void;
   update: (dt: number, t: number, genLevel: number) => void;
   dispose: () => void;
 }
@@ -213,14 +219,16 @@ function makeNumberPlateTexture(num: string): THREE.CanvasTexture {
  * Wing interior bounds: x ∈ [-1.6, 10.6], z ∈ [9.0, 26.8], ceiling H = 4.6m.
  */
 export function buildParkourCourse(
-  _tex: TextureLibrary,
+  tex: TextureLibrary,
   physics: BunkerPhysics,
   mats: ParkourCourseMaterials,
+  sharedGrounding?: GroundingKit,
 ): ParkourCourseHandle {
   const root = new THREE.Group();
   root.name = 'parkour_wing';
   const shootables: THREE.Object3D[] = [];
   const disposables: { dispose: () => void }[] = [];
+  const grounding = sharedGrounding ?? createGroundingKit(disposables, tex.contactShadowMap);
 
   const trackGeo = <T extends THREE.BufferGeometry>(g: T): T => {
     disposables.push(g);
@@ -261,11 +269,22 @@ export function buildParkourCourse(
   );
   const windowGlassMat = trackMat(
     new THREE.MeshStandardMaterial({
-      color: 0xd9e8f5,
-      emissive: 0xcfe2f2,
-      emissiveIntensity: 1.45,
-      roughness: 0.25,
+      color: 0xdce8f4,
+      emissive: 0xdbe8f5,
+      emissiveIntensity: 0.08,
+      roughness: 0.14,
+      metalness: 0.08,
+      transparent: true,
+      opacity: 0.15,
+      depthWrite: false,
+      side: THREE.DoubleSide,
     }),
+  );
+  const windowRevealMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x5c605c, roughness: 0.9, metalness: 0.04 }),
+  );
+  const windowSillMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x73766e, roughness: 0.78, metalness: 0.06 }),
   );
   const markerIdleMat = trackMat(
     new THREE.MeshStandardMaterial({
@@ -309,6 +328,12 @@ export function buildParkourCourse(
   wingCeil.rotation.x = Math.PI / 2;
   wingCeil.position.set(wCX, wH, wCZ);
   root.add(wingCeil);
+  const wingRoofMat = trackMat(new THREE.MeshBasicMaterial({ color: 0x050506, colorWrite: false, depthWrite: false }));
+  const wingRoof = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(wW + 0.8, 0.28, wD + 0.8)), wingRoofMat);
+  wingRoof.position.set(wCX, wH + 0.10, wCZ);
+  wingRoof.castShadow = true;
+  wingRoof.receiveShadow = false;
+  root.add(wingRoof);
 
   for (const bz of [12.0, 16.0, 20.0, 24.0]) {
     const beam = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(wW, 0.32, 0.34)), mats.ceilMat);
@@ -318,29 +343,113 @@ export function buildParkourCourse(
     root.add(beam);
   }
 
-  // Perimeter walls (West, East, South, and North wing wall flanking doorway opening x ∈ [2.5, 5.7])
-  const wingWestWall = new THREE.Mesh(trackGeo(applyWallBoxUVs(new THREE.BoxGeometry(0.35, wH, wD), 0.35, wH, wD, wH * 0.5, 3.8, 3.8, 0.4)), mats.wallMat);
-  wingWestWall.position.set(wMinX - 0.175, wH * 0.5, wCZ);
-  wingWestWall.receiveShadow = true;
-  root.add(wingWestWall);
-  shootables.push(wingWestWall);
+  // Perimeter walls (West wall segmented with 3 REAL open clerestory windows at wz = [13.5, 18.8, 24.0])
+  const pkWinZ = [13.5, 18.8, 24.0];
+  const pkWinW = 2.04;
+  const pkWinH = 0.84;
+  const pkWinY = 3.95;
+  const addWingWestSeg = (z0: number, z1: number, y0: number, y1: number) => {
+    const dS = z1 - z0;
+    const hS = y1 - y0;
+    const m = new THREE.Mesh(
+      trackGeo(
+        applyWallBoxUVs(
+          new THREE.BoxGeometry(0.35, hS, dS),
+          0.35,
+          hS,
+          dS,
+          (y0 + y1) * 0.5,
+          3.8,
+          3.8,
+          0.4 + (z0 - wMinZ),
+        ),
+      ),
+      mats.wallMat,
+    );
+    m.position.set(wMinX - 0.175, (y0 + y1) * 0.5, (z0 + z1) * 0.5);
+    m.castShadow = true;
+    m.receiveShadow = true;
+    root.add(m);
+    shootables.push(m);
+  };
+  let curZ = wMinZ;
+  for (const wz of pkWinZ) {
+    const zStart = wz - pkWinW * 0.5;
+    const zEnd = wz + pkWinW * 0.5;
+    addWingWestSeg(curZ, zStart, 0, wH);
+    addWingWestSeg(zStart, zEnd, 0, pkWinY - pkWinH * 0.5);
+    addWingWestSeg(zStart, zEnd, pkWinY + pkWinH * 0.5, wH);
+    curZ = zEnd;
+  }
+  addWingWestSeg(curZ, wMaxZ, 0, wH);
 
   const wingEastWall = new THREE.Mesh(trackGeo(applyWallBoxUVs(new THREE.BoxGeometry(0.35, wH, wD), 0.35, wH, wD, wH * 0.5, 3.8, 3.8, 2.7)), mats.wallMat);
   wingEastWall.position.set(wMaxX + 0.175, wH * 0.5, wCZ);
+  wingEastWall.castShadow = true;
   wingEastWall.receiveShadow = true;
   root.add(wingEastWall);
   shootables.push(wingEastWall);
 
   const wingSouthWall = new THREE.Mesh(trackGeo(applyWallBoxUVs(new THREE.BoxGeometry(wW + 0.7, wH, 0.35), wW + 0.7, wH, 0.35, wH * 0.5, 3.8, 3.8, 1.3)), mats.wallMat);
   wingSouthWall.position.set(wCX, wH * 0.5, wMaxZ + 0.175);
+  wingSouthWall.castShadow = true;
   wingSouthWall.receiveShadow = true;
   root.add(wingSouthWall);
   shootables.push(wingSouthWall);
 
-  // Subtle North upper strip closing gap above the main bunker height (3.8..4.6m)
+  // Subtle North upper strip closing gap above the main bunker height (3.8..5.1m)
   const northCap = new THREE.Mesh(trackGeo(applyWallBoxUVs(new THREE.BoxGeometry(wW, wH - 3.8, 0.36), wW, wH - 3.8, 0.36, 3.8 + (wH - 3.8) * 0.5, 3.8, 3.8, 0.9)), mats.wallMat);
   northCap.position.set(wCX, 3.8 + (wH - 3.8) * 0.5, wMinZ);
+  northCap.castShadow = true;
   root.add(northCap);
+
+  // Concrete baseboards + pure-black linear alphaMap corner grime seams (matches Hideout basement)
+  grounding.addBaseboard(root, wMinX + 0.04, wCZ, 0.12, wD, 0, 0.17, false);
+  grounding.addCornerGrimeRun(root, wMinX + 0.008, wCZ, wD - 0.1, Math.PI / 2, {
+    floorY: 0,
+    ceilH: wH,
+    floorH: 0.46,
+    floorSpread: 0.54,
+    baseboardOffset: 0.1,
+    includeCeiling: true,
+  });
+  grounding.addBaseboard(root, wMaxX - 0.04, wCZ, 0.12, wD, 0, 0.17, false);
+  grounding.addCornerGrimeRun(root, wMaxX - 0.008, wCZ, wD - 0.1, -Math.PI / 2, {
+    floorY: 0,
+    ceilH: wH,
+    floorH: 0.46,
+    floorSpread: 0.54,
+    baseboardOffset: 0.1,
+    includeCeiling: true,
+  });
+  grounding.addBaseboard(root, wCX, wMaxZ - 0.04, wW, 0.12, 0, 0.17, false);
+  grounding.addCornerGrimeRun(root, wCX, wMaxZ - 0.008, wW - 0.1, Math.PI, {
+    floorY: 0,
+    ceilH: wH,
+    floorH: 0.46,
+    floorSpread: 0.54,
+    baseboardOffset: 0.1,
+    includeCeiling: true,
+  });
+  // North wing wall flanking doorway opening x ∈ [2.5, 5.7]
+  grounding.addBaseboard(root, 0.45, wMinZ + 0.04, 4.1, 0.12, 0, 0.17, false);
+  grounding.addCornerGrimeRun(root, 0.45, wMinZ + 0.008, 4.1, 0, {
+    floorY: 0,
+    ceilH: wH,
+    floorH: 0.44,
+    floorSpread: 0.5,
+    baseboardOffset: 0.1,
+    includeCeiling: true,
+  });
+  grounding.addBaseboard(root, 8.15, wMinZ + 0.04, 4.9, 0.12, 0, 0.17, false);
+  grounding.addCornerGrimeRun(root, 8.15, wMinZ + 0.008, 4.9, 0, {
+    floorY: 0,
+    ceilH: wH,
+    floorH: 0.44,
+    floorSpread: 0.5,
+    baseboardOffset: 0.1,
+    includeCeiling: true,
+  });
 
   // Hazard dado band around wing interior walls
   const dadoH = 0.22;
@@ -388,37 +497,42 @@ export function buildParkourCourse(
   doorSignIn.position.set(4.1, 3.25, wMinZ + 0.22);
   root.add(doorSignIn);
 
-  // Barred clerestory daylight windows high along West wall
-  const clerestorySpots: THREE.SpotLight[] = [];
-  for (const wz of [13.5, 18.8, 24.0]) {
-    const wf = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.18, 0.92, 2.2)), mats.darkIronMat);
-    wf.position.set(wMinX + 0.04, 3.95, wz);
-    root.add(wf);
-    const pane = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(2.02, 0.78)), windowGlassMat);
-    pane.rotation.y = Math.PI / 2;
-    pane.position.set(wMinX + 0.14, 3.95, wz);
-    root.add(pane);
-    for (let bi = -2; bi <= 2; bi++) {
-      const bar = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.015, 0.015, 0.88, 6)), mats.rustSteelMat);
-      bar.position.set(wMinX + 0.17, 3.95, wz + bi * 0.38);
-      root.add(bar);
-    }
-    const cSpot = new THREE.SpotLight(0xeef5ff, 42, 16, Math.PI / 3.4, 0.75, 1.8);
-    cSpot.position.set(wMinX + 0.35, 3.92, wz);
-    const cTgt = new THREE.Object3D();
-    cTgt.position.set(wMinX + 5.6, 0.2, wz);
-    root.add(cTgt);
-    cSpot.target = cTgt;
-    root.add(cSpot);
-    clerestorySpots.push(cSpot);
+  // Open barred clerestory daylight windows high along West wall (lit strictly by the ONE global Hideout sun DirectionalLight!)
+  const pkWinBounces: THREE.PointLight[] = [];
+  for (const wz of pkWinZ) {
+    const wg = grounding.addRealWindowOpening(root, {
+      x: wMinX + 0.02,
+      y: pkWinY,
+      z: wz,
+      rotY: Math.PI / 2,
+      w: pkWinW,
+      h: pkWinH,
+      wallThickness: 0.35,
+      revealMat: windowRevealMat,
+      sillMat: windowSillMat,
+      frameMat: mats.darkIronMat,
+      barMat: mats.rustSteelMat,
+      glassMat: windowGlassMat,
+      barCount: 7,
+      castShadow: true,
+    });
+    const winBounce = new THREE.PointLight(0xdce8f2, 0.42, 6.0, 2.0);
+    winBounce.position.set(0, -0.22, 0.85);
+    wg.add(winBounce);
+    pkWinBounces.push(winBounce);
   }
 
   // Painted steel lane divider separating outbound lane (x=3.2) from return lane (x=7.8)
+  const postFootGeo = trackGeo(new THREE.BoxGeometry(0.15, 0.025, 0.15));
   for (const dz of [12.5, 15.2, 17.9, 20.6]) {
     const post = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.036, 0.036, 2.2, 8)), mats.rustSteelMat);
     post.position.set(5.55, 1.1, dz);
     post.castShadow = true;
     root.add(post);
+    const foot = new THREE.Mesh(postFootGeo, mats.darkIronMat);
+    foot.position.set(5.55, 0.0125, dz);
+    root.add(foot);
+    grounding.addRoundShadow(root, 5.55, dz, 0.36, 0.36, 0.56, 0);
   }
   for (const ry of [0.55, 1.15, 1.75]) {
     const rail = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.02, 0.02, 8.2, 8)), mats.darkIronMat);
@@ -435,6 +549,7 @@ export function buildParkourCourse(
     rackBench.castShadow = true;
     rackBench.receiveShadow = true;
     root.add(rackBench);
+    grounding.addSquareShadow(root, -1.1, cz, 0.92, 2.38, 0.64, 0);
     physics.addStaticBox(`pk_bench_${cz}`, -1.1, cz, 0.65, 2.1, 0.48, 0.24);
   }
 
@@ -498,8 +613,11 @@ export function buildParkourCourse(
         const foot = new THREE.Mesh(footGeo, mats.darkIronMat);
         foot.position.set(lx, 0.015, lz);
         g.add(foot);
+        grounding.addSquareShadow(g, lx, lz, 0.42, 0.42, 0.64, 0);
       }
     }
+    // Soft broad AO shadow cast by the raised platform deck onto the concrete floor
+    grounding.addSquareShadow(g, cx, cz, w * 1.12, d * 1.12, 0.34, 0);
 
     const barZGeo = trackGeo(new THREE.CylinderGeometry(0.022, 0.022, d - 0.22, 8));
     for (const sx of [-1, 1]) {
@@ -548,6 +666,10 @@ export function buildParkourCourse(
     p.castShadow = true;
     p.receiveShadow = true;
     startArch.add(p);
+    const foot = new THREE.Mesh(postFootGeo, mats.darkIronMat);
+    foot.position.set(laneAX + sx, 0.0125, 11.4);
+    startArch.add(foot);
+    grounding.addSquareShadow(startArch, laneAX + sx, 11.4, 0.48, 0.48, 0.62, 0);
     registerBox(`pk_start_p_${sx}`, laneAX + sx, 11.4, 0.16, 0.16, 2.75, 1.375);
   }
   const startBannerTex = trackTex(
@@ -589,7 +711,9 @@ export function buildParkourCourse(
     const pad = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.18, 0.04, 0.62)), rubberMat);
     pad.position.set(laneAX + sx, 0.02, 13.8);
     root.add(pad);
+    grounding.addSquareShadow(root, laneAX + sx, 13.8, 0.46, 0.88, 0.62, 0);
   }
+  grounding.addSquareShadow(root, laneAX, 13.8, vW * 1.06, 0.72, 0.36, 0);
   registerBox('pk_vault_1', laneAX, 13.8, vW, 0.34, vH, vH * 0.5);
   addBeacon(1.75, 0, 13.8, '01', Math.PI);
 
@@ -603,6 +727,10 @@ export function buildParkourCourse(
     post.position.set(laneAX + sx, 1.35, 16.9);
     post.castShadow = true;
     root.add(post);
+    const foot = new THREE.Mesh(postFootGeo, mats.darkIronMat);
+    foot.position.set(laneAX + sx, 0.0125, 16.9);
+    root.add(foot);
+    grounding.addSquareShadow(root, laneAX + sx, 16.9, 0.46, 0.46, 0.64, 0);
     registerBox(`pk_slide_post_${sx}`, laneAX + sx, 16.9, 0.14, 0.14, 2.7, 1.35);
   }
   const ductBody = new THREE.Mesh(
@@ -646,6 +774,7 @@ export function buildParkourCourse(
   const stepBand = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(2.14, 0.07, 1.18)), yellowPaintMat);
   stepBand.position.set(laneAX, 0.59, 20.4);
   root.add(stepBand);
+  grounding.addSquareShadow(root, laneAX, 20.4, 2.55, 1.58, 0.68, 0);
   registerBox('pk_step_a', laneAX, 20.4, 2.1, 1.15, 0.62, 0.31);
 
   addPlatform('pk_plat_a', 2.8, 24.6, 2.8, 2.3, 1.42);
@@ -668,6 +797,7 @@ export function buildParkourCourse(
   recoverStep.castShadow = true;
   recoverStep.receiveShadow = true;
   root.add(recoverStep);
+  grounding.addSquareShadow(root, 5.35, 22.8, 1.82, 1.52, 0.68, 0);
   registerBox('pk_gap_step', 5.35, 22.8, 1.4, 1.1, 0.64, 0.32);
 
   addPlatform('pk_plat_b', 7.9, 24.6, 2.8, 2.3, 1.42);
@@ -747,6 +877,7 @@ export function buildParkourCourse(
   finishMatMesh.position.set(laneBX, 0.07, 13.7);
   finishMatMesh.receiveShadow = true;
   root.add(finishMatMesh);
+  grounding.addSquareShadow(root, laneBX, 13.7, 3.05, 3.05, 0.58, 0);
   registerBox('pk_finish_mat', laneBX, 13.7, 2.6, 2.6, 0.14, 0.07);
 
   const finishBannerTex = trackTex(
@@ -758,6 +889,10 @@ export function buildParkourCourse(
     fp.position.set(laneBX + sx, 1.375, 12.4);
     fp.castShadow = true;
     root.add(fp);
+    const foot = new THREE.Mesh(postFootGeo, mats.darkIronMat);
+    foot.position.set(laneBX + sx, 0.0125, 12.4);
+    root.add(foot);
+    grounding.addSquareShadow(root, laneBX + sx, 12.4, 0.44, 0.44, 0.62, 0);
     registerBox(`pk_finish_p_${sx}`, laneBX + sx, 12.4, 0.14, 0.14, 2.75, 1.375);
   }
   const finishHeader = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(2.95, 0.52, 0.12)), finishBannerMat);
@@ -840,13 +975,14 @@ export function buildParkourCourse(
     finishPadBounds: { minX: laneBX - 1.3, maxX: laneBX + 1.3, minZ: 12.4, maxZ: 15.0 },
     isInsideCourse,
     setActiveCheckpoint,
-    setDaylight(skyColor, emissiveIntensity, spotColor, spotScale) {
+    setDaylight(skyColor, emissiveIntensity, sunDir, spotScale = 1.0) {
       windowGlassMat.color.copy(skyColor);
       windowGlassMat.emissive.copy(skyColor);
-      windowGlassMat.emissiveIntensity = emissiveIntensity * 0.78;
-      for (let i = 0; i < clerestorySpots.length; i++) {
-        clerestorySpots[i].color.copy(spotColor);
-        clerestorySpots[i].intensity = 44 * spotScale;
+      windowGlassMat.emissiveIntensity = Math.min(0.22, emissiveIntensity * 0.12);
+      const westFacing = sunDir ? THREE.MathUtils.clamp(-sunDir.x, 0, 1) : 0.0;
+      for (const wb of pkWinBounces) {
+        wb.color.copy(skyColor);
+        wb.intensity = 0.34 * Math.max(0.12, spotScale) * (0.5 + 0.55 * westFacing);
       }
     },
     update(_dt, t, genLevel) {
