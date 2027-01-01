@@ -15,10 +15,12 @@ import { FACTORY_SPAWNS } from './factoryData';
 import type { BuiltFactoryMap } from './factoryMap';
 import type { FactoryAIManager } from './factoryAI';
 import type { BuiltUnrecordMap } from './unrecordMap';
+import type { UnrecordAIManager } from './unrecordAI';
 import { CoopAvatar } from './coopAvatar';
 import type { CoopClient, CoopPlayerState, CoopShotEvent } from './coopClient';
 import { buildHideoutScene, BuiltHideout } from './sceneBuilder';
 import { createTextureLibrary, TextureLibrary } from './textures';
+import { applyUnifiedSunLight, computeUnifiedLampPower } from './skyLighting';
 import {
   createTimeOfDayState,
   evaluateTimeOfDay,
@@ -724,6 +726,7 @@ class BunkerSSAOPass extends Pass {
   private blurQuad: FullScreenQuad;
   private compQuad: FullScreenQuad;
   private hiddenTmp: THREE.Object3D[] = [];
+  private _tmpClearColor = new THREE.Color();
   private halfW = 640;
   private halfH = 360;
   public aoEnabled = true;
@@ -731,6 +734,10 @@ class BunkerSSAOPass extends Pass {
 
   public get depthTexture(): THREE.DepthTexture {
     return this.normalDepthRT.depthTexture!;
+  }
+
+  public get fgMaskTexture(): THREE.Texture {
+    return this.fgMaskRT.texture;
   }
 
   public addSkipRoot(obj: THREE.Object3D): void {
@@ -780,14 +787,18 @@ class BunkerSSAOPass extends Pass {
     };
     this.aoRT = new THREE.WebGLRenderTarget(this.halfW, this.halfH, aoOpts);
     this.aoBlurRT = new THREE.WebGLRenderTarget(this.halfW, this.halfH, aoOpts);
-    this.fgMaskRT = new THREE.WebGLRenderTarget(this.halfW, this.halfH, {
-      minFilter: THREE.LinearFilter,
-      magFilter: THREE.LinearFilter,
-      format: THREE.RGBAFormat,
-      type: THREE.UnsignedByteType,
-      depthBuffer: true,
-      stencilBuffer: false,
-    });
+    this.fgMaskRT = new THREE.WebGLRenderTarget(
+      Math.max(1, Math.floor(width)),
+      Math.max(1, Math.floor(height)),
+      {
+        minFilter: THREE.LinearFilter,
+        magFilter: THREE.LinearFilter,
+        format: THREE.RGBAFormat,
+        type: THREE.UnsignedByteType,
+        depthBuffer: true,
+        stencilBuffer: false,
+      },
+    );
 
     this.normalMat = new THREE.MeshNormalMaterial({ side: THREE.DoubleSide });
     this.fgMaskMat = new THREE.MeshBasicMaterial({ color: 0xffffff, side: THREE.DoubleSide });
@@ -1112,7 +1123,7 @@ class BunkerSSAOPass extends Pass {
     this.normalDepthRT.setSize(this.halfW, this.halfH);
     this.aoRT.setSize(this.halfW, this.halfH);
     this.aoBlurRT.setSize(this.halfW, this.halfH);
-    this.fgMaskRT.setSize(this.halfW, this.halfH);
+    this.fgMaskRT.setSize(Math.max(1, Math.floor(width)), Math.max(1, Math.floor(height)));
     this.aoMat.uniforms.uResolution.value.set(this.halfW, this.halfH);
     this.blurMat.uniforms.uTexel.value.set(1 / this.halfW, 1 / this.halfH);
   }
@@ -1181,8 +1192,8 @@ class BunkerSSAOPass extends Pass {
       }
       this.hiddenTmp.length = 0;
 
-      // Build lightweight half-res foreground mask for weaponRoot & trueBody so world AO never bleeds through them
-      if (this.aoEnabled && this.fgMaskRoots.length > 0) {
+      // Build full-res foreground mask for weaponRoot & trueBody so world AO & volumetric god-rays never bleed through them
+      if ((this.aoEnabled || this.needsDepthOnly) && this.fgMaskRoots.length > 0) {
         const fgHidden: THREE.Object3D[] = [];
         const activeFg = this.fgMaskRoots.filter((r) => r.visible);
         if (activeFg.length > 0) {
@@ -1195,23 +1206,23 @@ class BunkerSSAOPass extends Pass {
             }
           });
           this.scene.overrideMaterial = this.fgMaskMat;
-          const prevClearColor = renderer.getClearColor(new THREE.Color());
+          renderer.getClearColor(this._tmpClearColor);
           const prevClearAlpha = renderer.getClearAlpha();
           renderer.setClearColor(0x000000, 1);
           renderer.setRenderTarget(this.fgMaskRT);
           renderer.clear(true, true, false);
           renderer.render(this.scene, this.camera);
-          renderer.setClearColor(prevClearColor, prevClearAlpha);
+          renderer.setClearColor(this._tmpClearColor, prevClearAlpha);
           for (let i = 0; i < fgHidden.length; i++) {
             fgHidden[i].visible = true;
           }
         } else {
-          const prevClearColor = renderer.getClearColor(new THREE.Color());
+          renderer.getClearColor(this._tmpClearColor);
           const prevClearAlpha = renderer.getClearAlpha();
           renderer.setClearColor(0x000000, 1);
           renderer.setRenderTarget(this.fgMaskRT);
           renderer.clear(true, false, false);
-          renderer.setClearColor(prevClearColor, prevClearAlpha);
+          renderer.setClearColor(this._tmpClearColor, prevClearAlpha);
         }
       }
 
@@ -1424,6 +1435,7 @@ export class HideoutEngine {
   private factoryLoadPromise: Promise<void> | null = null;
   private unrecordPhysics: BunkerPhysics | null = null;
   private unrecord: BuiltUnrecordMap | null = null;
+  private unrecordAI: UnrecordAIManager | null = null;
   private unrecordRagdoll: HumanoidRagdoll | null = null;
   private unrecordLoadPromise: Promise<void> | null = null;
   private coopGroup = new THREE.Group();
@@ -1498,6 +1510,7 @@ export class HideoutEngine {
   private bipodAnim = 0;
   private canBraceCache = false;
   private stress = 0;
+  private heartRateBpm = 70;
   private breathPhase = 0;
   private heartbeatTimer = 0;
   private camRoll = 0;
@@ -1847,7 +1860,12 @@ export class HideoutEngine {
     this.hideoutRagdoll.setDebugVisible(Boolean(this.graphics.showColliders));
     this.scene.add(this.hideoutRagdoll.debugGroup);
     this.audio = new BunkerAudio();
-    this.audio.setSettings(this.graphics.audioEnabled, this.graphics.masterVolume);
+    this.audio.setSettings(
+      this.graphics.audioEnabled,
+      this.graphics.masterVolume,
+      this.graphics.musicEnabled ?? true,
+      this.graphics.musicVolume ?? 0.65,
+    );
     this.impactHandler = (sound: Parameters<NonNullable<BunkerPhysics['onImpact']>>[0], speed: number, pos?: { x: number; y: number; z: number }) => {
       this.audio.playImpact(sound, speed);
       if (pos && speed > 1.2) {
@@ -1926,6 +1944,7 @@ export class HideoutEngine {
         w,
         h,
       );
+      this.volumetricPass.setFgMaskTexture(this.ssaoPass.fgMaskTexture);
       this.composer.addPass(this.volumetricPass);
       // Adapt camera exposure on true linear HDR scene BEFORE bloom so bright sunlight never explodes into whiteout halos
       this.adaptPass = new EyeAdaptationPass();
@@ -2057,7 +2076,12 @@ export class HideoutEngine {
     this.built.dustPoints.visible = next.dustEnabled;
     this.physics.setDebugVisible(Boolean(next.showColliders));
     this.ragdoll.setDebugVisible(Boolean(next.showColliders));
-    this.audio.setSettings(next.audioEnabled, next.masterVolume);
+    this.audio.setSettings(
+      next.audioEnabled,
+      next.masterVolume,
+      next.musicEnabled ?? true,
+      next.musicVolume ?? 0.65,
+    );
     const desiredPack = next.texturePack ?? 'modernarch';
     this.textures.setTexturePack(desiredPack);
     this.factory?.setTexturePack(desiredPack);
@@ -2639,6 +2663,10 @@ export class HideoutEngine {
     this.damageFlash = 0;
     this.built.root.visible = false;
     if (this.unrecord) this.unrecord.root.visible = false;
+    if (this.unrecordAI) {
+      this.unrecordAI.root.visible = false;
+      this.unrecordAI.deactivateRagdolls();
+    }
     this.built.sunLight.visible = true;
     factory.root.visible = true;
     factoryAI.root.visible = true;
@@ -2712,6 +2740,10 @@ export class HideoutEngine {
       this.factoryAI.root.visible = false;
       this.factoryAI.deactivateRagdolls();
     }
+    if (this.unrecordAI) {
+      this.unrecordAI.root.visible = false;
+      this.unrecordAI.deactivateRagdolls();
+    }
     this.built.root.visible = true;
     this.built.sunLight.visible = true;
     this.physics = this.hideoutPhysics;
@@ -2758,14 +2790,17 @@ export class HideoutEngine {
   }
 
   private async ensureUnrecordBuilt(): Promise<void> {
-    if (this.unrecord && this.unrecordPhysics && this.unrecordRagdoll) return;
+    if (this.unrecord && this.unrecordPhysics && this.unrecordRagdoll && this.unrecordAI) return;
     if (this.unrecordLoadPromise) {
       await this.unrecordLoadPromise;
       return;
     }
     this.callbacks.onToast?.('Unrecord: Bejárat betöltése...');
     this.unrecordLoadPromise = (async () => {
-      const { buildUnrecordMap } = await import('./unrecordMap');
+      const [{ buildUnrecordMap }, { UnrecordAIManager }] = await Promise.all([
+        import('./unrecordMap'),
+        import('./unrecordAI'),
+      ]);
       if (this.disposed) return;
       this.unrecordPhysics = new BunkerPhysics('unrecord');
       this.unrecordPhysics.setDebugVisible(false);
@@ -2786,6 +2821,30 @@ export class HideoutEngine {
       this.unrecord = buildUnrecordMap(this.unrecordPhysics);
       this.unrecord.root.visible = false;
       this.scene.add(this.unrecord.root);
+
+      this.unrecordAI = new UnrecordAIManager(this.unrecordPhysics, this.isSoftwareGl);
+      this.unrecordAI.root.visible = false;
+      this.unrecordAI.onCallout = (msg) => this.callbacks.onToast?.(msg);
+      this.unrecordAI.onParkour = (kind, pos) => {
+        if (pos.distanceTo(this.playerPos) < 22) {
+          if (kind === 'vault') this.audio.playVault();
+          else if (kind === 'mantle') this.audio.playMantle();
+          else this.audio.playJumpLand(0.62);
+        }
+      };
+      this.unrecordAI.onFall = (event, pos) => {
+        if (pos.distanceTo(this.playerPos) < 26) {
+          if (event === 'slip') {
+            this.audio.playSlip();
+            this.audio.playBodyFall(0.9);
+          } else if (event === 'recoil') {
+            this.audio.playBodyFall(1.1);
+          } else {
+            this.audio.playGetUp();
+          }
+        }
+      };
+      this.scene.add(this.unrecordAI.root);
     })();
     try {
       await this.unrecordLoadPromise;
@@ -2794,10 +2853,33 @@ export class HideoutEngine {
     }
   }
 
+  private respawnPlayerInUnrecord(): void {
+    if (!this.unrecord) return;
+    const sp = this.unrecord.spawn;
+    this.ragdoll.deactivate();
+    this.ragdollState = 'standing';
+    this.parkourAction = 'none';
+    this.playerHp = 100;
+    this.damageFlash = 0.85;
+    this.stress = 0.2;
+    this.playerPos.set(sp.pos[0], sp.pos[1], sp.pos[2]);
+    this.currentSupportY = sp.pos[1] - 1.68;
+    this.peakFallY = this.currentSupportY;
+    this.playerVel.set(0, 0, 0);
+    this.yaw = sp.yaw;
+    this.prevYaw = sp.yaw;
+    this.pitch = sp.pitch;
+    this.onGround = true;
+    this.crouching = false;
+    this.leanAmount = 0;
+    this.clearDecals();
+    this.callbacks.onToast?.('Elesett! Újraéledés: Unrecord Bejárat');
+  }
+
   public travelToUnrecord(): void {
-    if (!this.unrecord || !this.unrecordPhysics || !this.unrecordRagdoll) {
+    if (!this.unrecord || !this.unrecordPhysics || !this.unrecordRagdoll || !this.unrecordAI) {
       void this.ensureUnrecordBuilt().then(() => {
-        if (!this.disposed && this.unrecord && this.unrecordPhysics && this.unrecordRagdoll) {
+        if (!this.disposed && this.unrecord && this.unrecordPhysics && this.unrecordRagdoll && this.unrecordAI) {
           this.travelToUnrecord();
         }
       });
@@ -2819,6 +2901,8 @@ export class HideoutEngine {
     }
     this.unrecord.root.visible = true;
     this.unrecord.sunLight.visible = true;
+    this.unrecordAI.root.visible = true;
+    this.unrecordAI.resetAll();
     this.physics = this.unrecordPhysics;
     this.ragdoll = this.unrecordRagdoll;
     const showDbg = Boolean(this.graphics.showColliders);
@@ -2829,11 +2913,17 @@ export class HideoutEngine {
     this.unrecordPhysics.setDebugVisible(showDbg);
     this.unrecordRagdoll.setDebugVisible(showDbg);
 
-    this.camera.far = 140;
+    this.camera.far = 260;
     this.camera.updateProjectionMatrix();
     const fog = this.scene.fog as THREE.FogExp2;
-    fog.color.setHex(0xd8dde0);
+    fog.color.copy(this.todState.fogColor);
     fog.density = 0.011;
+    this.scene.environmentIntensity = Math.max(0.16, this.todState.envIntensity * 1.65);
+    this.unrecord.setDaylight(
+      this.todState,
+      (performance.now() - this.startTs) / 1000,
+      computeUnifiedLampPower(this.levels.generator, this.todState),
+    );
 
     this.ragdollState = 'standing';
     this.parkourAction = 'none';
@@ -3656,6 +3746,8 @@ export class HideoutEngine {
 
     if (this.activeMap === 'factory' && this.factoryAI) {
       this.factoryAI.notifyGunshot(shotOrigin);
+    } else if (this.activeMap === 'unrecord' && this.unrecordAI) {
+      this.unrecordAI.notifyGunshot(shotOrigin);
     }
     this.coopClient?.sendShoot({
       weapon: this.equippedWeapon,
@@ -3690,10 +3782,13 @@ export class HideoutEngine {
 
       const wallHits = this.shotRaycaster.intersectObjects(rangeTargets, false);
       const propHits = this.shotRaycaster.intersectObjects(propMeshes, true);
-      const enemyHits =
-        this.activeMap === 'factory' && this.factoryAI
-          ? this.shotRaycaster.intersectObjects(this.factoryAI.hitMeshes, false)
-          : [];
+      const activeAI =
+        this.activeMap === 'factory'
+          ? this.factoryAI
+          : this.activeMap === 'unrecord'
+            ? this.unrecordAI
+            : null;
+      const enemyHits = activeAI ? this.shotRaycaster.intersectObjects(activeAI.hitMeshes, false) : [];
 
       const bestWall = wallHits[0];
       const bestProp = propHits[0];
@@ -3711,8 +3806,8 @@ export class HideoutEngine {
         .clone()
         .addScaledVector(_pelletDir, 36);
 
-      if (hitEnemyCloser && bestEnemy && this.factoryAI) {
-        const res = this.factoryAI.tryHitEnemy(
+      if (hitEnemyCloser && bestEnemy && activeAI) {
+        const res = activeAI.tryHitEnemy(
           bestEnemy.object,
           bestEnemy.point,
           this.shotRaycaster.ray.direction,
@@ -3865,12 +3960,33 @@ export class HideoutEngine {
       (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight')) && !this.crouching && hSpeed > 3.6;
 
     // Adrenaline / Stress dynamics & organic breathing cycle
+    const combatTension =
+      this.activeMap === 'unrecord' && this.unrecordAI
+        ? this.unrecordAI.getCombatTension(this.playerPos)
+        : this.activeMap === 'factory' && this.factoryAI
+          ? this.factoryAI.getCombatTension(this.playerPos)
+          : 0;
+    const lowHpFloor =
+      this.activeMap === 'unrecord' || this.activeMap === 'factory'
+        ? Math.max(0, (55 - this.playerHp) / 55) * 0.42
+        : 0;
+    const stressFloor = Math.min(0.68, Math.max(lowHpFloor, combatTension * 0.68));
+
     if (isSprinting) {
-      this.stress = Math.min(1, this.stress + dt * 0.13);
+      this.stress = Math.min(1, this.stress + dt * 0.14);
+    } else if (this.stress < stressFloor) {
+      // Being actively hunted or wounded steadily pulls heart rate up
+      this.stress = Math.min(stressFloor, this.stress + dt * 0.16);
     } else {
-      const decay = hSpeed < 0.3 ? 0.115 : 0.068;
-      this.stress = Math.max(0, this.stress - dt * decay);
+      const decay = hSpeed < 0.3 ? 0.105 : 0.064;
+      this.stress = Math.max(stressFloor, this.stress - dt * decay);
     }
+
+    // Derive natural smoothed BPM (68 resting -> 178 full combat adrenaline)
+    const targetBpm = 68 + this.stress * 110 + (isSprinting ? 8 : 0);
+    const bpmRate = targetBpm > this.heartRateBpm ? 4.2 : 2.8;
+    this.heartRateBpm += (targetBpm - this.heartRateBpm) * (1 - Math.exp(-bpmRate * dt));
+
     this.breathPhase += dt * (1.85 + this.stress * 2.8);
 
     // Subtle heartbeat foley when adrenaline is elevated
@@ -5138,13 +5254,17 @@ export class HideoutEngine {
     this.built.windowGlassMat.emissiveIntensity = Math.min(0.14, tod.windowEmissiveIntensity * 0.075);
     this.built.exterior.update(tod, t);
 
-    // Lock the ONE single global sun DirectionalLight to the exact skybox sunDir covering all 3 Hideout rooms
-    this.built.sunTarget.position.set(9.5, 1.5, 8.9);
-    this.built.sunLight.position
-      .copy(this.built.sunTarget.position)
-      .addScaledVector(tod.sunDir, 60);
-    this.built.sunLight.color.copy(tod.spotColor);
-    this.built.sunLight.intensity = this.built.baseSunIntensity * tod.spotIntensityScale;
+    // Unified global sun lock (shared by Hideout basement & every future map)
+    applyUnifiedSunLight(
+      this.built.sunLight,
+      this.built.sunTarget,
+      9.5,
+      1.5,
+      8.9,
+      this.built.baseSunIntensity,
+      tod,
+      60,
+    );
 
     for (let i = 0; i < this.built.daylightWindows.length; i++) {
       const w = this.built.daylightWindows[i];
@@ -5166,19 +5286,16 @@ export class HideoutEngine {
       tod.spotIntensityScale,
     );
 
+    // Unified fog color & IBL environment intensity across ALL maps (Hideout, Factory, Unrecord & future maps)
     const fog = this.scene.fog as THREE.FogExp2;
-    if (this.activeMap === 'unrecord') {
-      fog.color.setHex(0xd8dde0);
-      fog.density = 0.011;
-      this.scene.environmentIntensity = 0.85;
-    } else {
-      fog.color.copy(tod.fogColor);
-      // Matte dielectrics have low envMapIntensity (0.34-0.68), so glossy/metallic/glazed surfaces reflect cleanly!
-      this.scene.environmentIntensity = Math.max(0.16, tod.envIntensity * 1.65);
-    }
+    fog.color.copy(tod.fogColor);
+    this.scene.environmentIntensity = Math.max(0.16, tod.envIntensity * 1.65);
 
-    // Ceiling lamps brightness + authentic flicker when generator is Lv 1 + subtle daylight contrast balance
-    const genPower = (genLvl === 1 ? 0.68 : genLvl === 2 ? 1.05 : 1.38) * tod.lampBoost;
+    // Unified ceiling/fixture lamp brightness curve across ALL maps
+    const genPower = computeUnifiedLampPower(genLvl, tod);
+    if (this.unrecord && this.activeMap === 'unrecord') {
+      this.unrecord.setDaylight(tod, t, genPower);
+    }
     for (const lamp of this.built.lampLights) {
       let flicker = 1.0;
       if (genLvl === 1) {
@@ -5250,15 +5367,24 @@ export class HideoutEngine {
     });
     if (this.volumetricPass) {
       const hazeFactor = ventLvl === 1 ? 1.15 : ventLvl === 2 ? 0.78 : 0.48;
-      this.volumetricPass.volEnabled = this.activeMap === 'hideout';
+      if (this.activeMap === 'unrecord' && this.unrecord) {
+        this.volumetricPass.volEnabled = true;
+        this.volumetricPass.setSunLight(this.unrecord.sunLight);
+        this.volumetricPass.indoorMode = 'unrecord';
+      } else {
+        this.volumetricPass.volEnabled = this.activeMap === 'hideout';
+        this.volumetricPass.setSunLight(this.built.sunLight);
+        this.volumetricPass.indoorMode = 'hideout';
+      }
       this.volumetricPass.time = t;
       this.volumetricPass.haze = hazeFactor;
       this.volumetricPass.intensityScale = tod.shaftOpacityScale;
     }
 
-    // Ambient bunker audio + shooting range animations
+    // Ambient bunker audio + pulse-driven adaptive music + shooting range animations
     const genDist = this.playerPos.distanceTo(this.built.stations.generator.focusPoint);
     this.audio.updateAmbience(dt, genLvl, ventLvl, genDist);
+    this.audio.updateMusic(dt, this.stress, this.heartRateBpm);
     this.built.shootingRange.update(dt, t, genLvl, this.levels.range ?? 1);
     this.built.parkourCourse.update(dt, t, genLvl);
     if (this.activeMap === 'factory' && this.factory && this.factoryAI) {
@@ -5311,6 +5437,55 @@ export class HideoutEngine {
             this.handRollVel += (Math.random() - 0.5) * 1.4;
             if (this.playerHp <= 0) {
               this.respawnPlayerInFactory();
+            }
+          } else {
+            if (dist < 16) {
+              this.muzzleExpFlash = Math.min(1.0, this.muzzleExpFlash + (1 - dist / 16) * 0.22);
+            }
+            this.spawnSparks(ev.endPoint, 0xd8b878, 3);
+          }
+        },
+      );
+    } else if (this.activeMap === 'unrecord' && this.unrecord && this.unrecordAI) {
+      if (this.damageFlash > 0) {
+        this.damageFlash = Math.max(0, this.damageFlash - dt * 2.4);
+      }
+      const daylightFactor = THREE.MathUtils.clamp((tod.sunElevationDeg + 6) / 42, 0, 1);
+      this.unrecordAI.update(
+        dt,
+        this.playerPos,
+        this.playerHp > 0 && this.ragdollState !== 'recovering',
+        daylightFactor,
+        this.unrecord.shootableWalls,
+        (ev) => {
+          const dist = ev.shooterPos.distanceTo(this.playerPos);
+          if (dist < 44 && ev.weaponId) {
+            this.audio.playGunshot(ev.weaponId);
+          }
+          const tGeo = new THREE.BufferGeometry().setFromPoints([ev.origin, ev.endPoint]);
+          const tMat = new THREE.LineBasicMaterial({
+            color: ev.weaponId === 'ksvk' ? 0xffe08a : 0xffaa55,
+            transparent: true,
+            opacity: 0.78,
+          });
+          const line = new THREE.Line(tGeo, tMat);
+          this.scene.add(line);
+          this.activeTracers.push({ line, life: 0.065, maxLife: 0.065 });
+          if (ev.hitPlayer) {
+            if (this.ragdollState === 'falling' || this.ragdollState === 'down') {
+              const incomingDir = ev.endPoint.clone().sub(ev.origin).normalize();
+              this.ragdoll.applyBulletImpulse('torso', ev.endPoint, incomingDir, ev.impulse ?? 7.4);
+            }
+            this.playerHp = Math.max(0, this.playerHp - ev.damage);
+            this.damageFlash = 1.0;
+            this.camShake = Math.min(1.0, this.camShake + 0.55);
+            this.muzzleExpFlash = Math.min(1.0, this.muzzleExpFlash + 0.25);
+            this.stress = Math.min(1, this.stress + 0.24);
+            this.handLagVelZ += 0.35;
+            this.freeAimPitchVel += (Math.random() - 0.5) * 0.9;
+            this.handRollVel += (Math.random() - 0.5) * 1.4;
+            if (this.playerHp <= 0) {
+              this.respawnPlayerInUnrecord();
             }
           } else {
             if (dist < 16) {
@@ -5514,9 +5689,9 @@ export class HideoutEngine {
       // Lightweight fallback eye adaptation on software WebGL (daylight + directional heuristic)
       this.camera.getWorldDirection(_camDir);
       const lookDayWin = Math.max(0, -_camDir.x) * 0.45 + Math.max(0, -_camDir.z) * 0.45;
-      const liveScale = this.built.sunLight.intensity / Math.max(0.1, this.built.baseSunIntensity);
+      const liveScale = this.todState.spotIntensityScale;
       const daylightLoad = THREE.MathUtils.clamp((liveScale - 0.35) * 0.55, 0, 0.65);
-      const rangeDark = this.playerPos.x > 11.5 ? -0.35 : 0;
+      const rangeDark = this.activeMap === 'hideout' && this.playerPos.x > 11.5 ? -0.35 : 0;
       const targetMult = THREE.MathUtils.clamp(1.02 - lookDayWin * 0.45 - daylightLoad * 0.5 - rangeDark * 0.85, 0.38, 1.65);
       const speed = targetMult < this.softAdaptExposureMult ? 3.2 : 1.0;
       this.softAdaptExposureMult = THREE.MathUtils.lerp(
@@ -5637,13 +5812,33 @@ export class HideoutEngine {
                 yaw: this.yaw,
               }
             : undefined,
-        playerHp: this.activeMap === 'factory' ? this.playerHp : undefined,
-        enemyAlive: this.activeMap === 'factory' ? this.factoryAI?.getAliveCount() : undefined,
-        enemyTotal: this.activeMap === 'factory' ? this.factoryAI?.getTotalCount() : undefined,
-        enemyKills: this.activeMap === 'factory' ? this.factoryAI?.kills : undefined,
-        damageFlash: this.activeMap === 'factory' ? this.damageFlash : 0,
+        playerHp:
+          this.activeMap === 'factory' || this.activeMap === 'unrecord' ? this.playerHp : undefined,
+        enemyAlive:
+          this.activeMap === 'factory'
+            ? this.factoryAI?.getAliveCount()
+            : this.activeMap === 'unrecord'
+              ? this.unrecordAI?.getAliveCount()
+              : undefined,
+        enemyTotal:
+          this.activeMap === 'factory'
+            ? this.factoryAI?.getTotalCount()
+            : this.activeMap === 'unrecord'
+              ? this.unrecordAI?.getTotalCount()
+              : undefined,
+        enemyKills:
+          this.activeMap === 'factory'
+            ? this.factoryAI?.kills
+            : this.activeMap === 'unrecord'
+              ? this.unrecordAI?.kills
+              : undefined,
+        damageFlash:
+          this.activeMap === 'factory' || this.activeMap === 'unrecord' ? this.damageFlash : 0,
         coopRoomCode: this.coopClient?.getRoom()?.code ?? null,
         coopPlayerCount: this.coopClient?.getRoom()?.players.length ?? 0,
+        heartRateBpm: Math.round(this.heartRateBpm),
+        musicTier: this.audio.getMusicStatus().tier,
+        musicTrack: this.audio.getMusicStatus().trackTitle || undefined,
       });
     }
 
@@ -5674,6 +5869,7 @@ export class HideoutEngine {
     this.decalGeo.dispose();
     this.decalMat.dispose();
     this.factoryAI?.dispose();
+    this.unrecordAI?.dispose();
     this.factory?.dispose();
     this.unrecord?.dispose();
     this.built.dispose();

@@ -350,6 +350,15 @@ export function GraphicsPanel({
               value={settings.masterVolume}
               onChange={(v) => patch('masterVolume', v)}
             />
+            <SliderField
+              label="Adaptív zene"
+              valueLabel={`${Math.round((settings.musicVolume ?? 0.65) * 100)}%`}
+              min={0}
+              max={1}
+              step={0.05}
+              value={settings.musicVolume ?? 0.65}
+              onChange={(v) => patch('musicVolume', v)}
+            />
           </div>
 
           {/* Toggles */}
@@ -378,6 +387,11 @@ export function GraphicsPanel({
             <ToggleButton label="Árnyékok" active={settings.shadowsEnabled} onClick={() => patch('shadowsEnabled', !settings.shadowsEnabled)} />
             <ToggleButton label="Porszemcsék" active={settings.dustEnabled} onClick={() => patch('dustEnabled', !settings.dustEnabled)} />
             <ToggleButton label="Hanghatások" active={settings.audioEnabled} onClick={() => patch('audioEnabled', !settings.audioEnabled)} />
+            <ToggleButton
+              label="Adaptív zene"
+              active={settings.musicEnabled ?? true}
+              onClick={() => patch('musicEnabled', !(settings.musicEnabled ?? true))}
+            />
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#2a2c29] pt-4">

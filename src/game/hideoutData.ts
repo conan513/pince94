@@ -703,6 +703,8 @@ export const DEFAULT_GRAPHICS: GraphicsSettings = {
   dustEnabled: true,
   audioEnabled: true,
   masterVolume: 0.55,
+  musicEnabled: true,
+  musicVolume: 0.65,
   showColliders: false,
   bodycamOptics: 0.85,
   motionBlur: true,

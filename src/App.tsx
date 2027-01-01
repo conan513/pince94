@@ -633,12 +633,13 @@ export default function App() {
           )}
 
           {/* Subtle red edge vignette on incoming AI gunshot hit */}
-          {telemetry.activeMap === 'factory' && (telemetry.damageFlash ?? 0) > 0.05 && (
-            <div className="pointer-events-none fixed inset-0 z-20 bg-[radial-gradient(circle_at_center,transparent_40%,rgba(165,24,18,0.68)_100%)]" />
-          )}
+          {(telemetry.activeMap === 'factory' || telemetry.activeMap === 'unrecord') &&
+            (telemetry.damageFlash ?? 0) > 0.05 && (
+              <div className="pointer-events-none fixed inset-0 z-20 bg-[radial-gradient(circle_at_center,transparent_40%,rgba(165,24,18,0.68)_100%)]" />
+            )}
 
-          {/* Compact Factory Combat Status HUD (HP, alive enemies, kills) */}
-          {telemetry.activeMap === 'factory' && (
+          {/* Compact Combat Status HUD (HP, alive enemies, kills) */}
+          {(telemetry.activeMap === 'factory' || telemetry.activeMap === 'unrecord') && (
             <div className="pointer-events-none fixed right-5 top-14 z-10 min-w-[168px] border border-[#524e45]/75 bg-[#101213]/90 px-3.5 py-2 text-right">
               <div className="flex items-center justify-between gap-3 text-[11px] font-mono-tabular">
                 <span className="text-[#a8a397]">HP</span>
@@ -782,6 +783,7 @@ export default function App() {
                 <div className="mt-1.5 flex items-center justify-end gap-2">
                   <span className="text-[10px] font-mono-tabular text-[#a59f92]">
                     {telemetry.weapon.stress >= 0.42 ? 'STRESSZ' : 'PULZUS'}
+                    {telemetry.heartRateBpm ? ` ${telemetry.heartRateBpm} BPM` : ''}
                   </span>
                   <div className="h-1 w-20 bg-[#222425]">
                     <div
@@ -791,6 +793,27 @@ export default function App() {
                       style={{ width: `${Math.round(telemetry.weapon.stress * 100)}%` }}
                     />
                   </div>
+                </div>
+              )}
+              {telemetry.musicTrack && (
+                <div className="mt-0.5 flex items-center justify-end gap-1.5 text-[9px] font-mono-tabular text-[#8f8b80]">
+                  <span
+                    className={
+                      telemetry.musicTier === 'fast'
+                        ? 'text-[#e07a44]'
+                        : telemetry.musicTier === 'mid'
+                          ? 'text-[#d6b26f]'
+                          : 'text-[#8ba38e]'
+                    }
+                  >
+                    {telemetry.musicTier === 'fast'
+                      ? 'GYORS'
+                      : telemetry.musicTier === 'mid'
+                        ? 'FESZÜLT'
+                        : 'LASSÚ'}
+                  </span>
+                  <span>·</span>
+                  <span>{telemetry.musicTrack}</span>
                 </div>
               )}
 

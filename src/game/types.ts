@@ -118,6 +118,8 @@ export interface GraphicsSettings {
   dustEnabled: boolean;
   audioEnabled: boolean;
   masterVolume: number; // 0..1
+  musicEnabled?: boolean;
+  musicVolume?: number; // 0..1
   showColliders?: boolean;
   bodycamOptics?: number; // 0..1 (fisheye distortion, edge CA, lens housing)
   motionBlur?: boolean; // directional/radial camera turn & sprint motion blur
@@ -277,4 +279,7 @@ export interface EngineTelemetry {
   damageFlash?: number;
   coopRoomCode?: string | null;
   coopPlayerCount?: number;
+  heartRateBpm?: number;
+  musicTier?: 'slow' | 'mid' | 'fast';
+  musicTrack?: string;
 }

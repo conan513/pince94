@@ -35,6 +35,7 @@ const VOLUMETRIC_RAYMARCH_FRAG = /* glsl */ `
   uniform float uSunPower;
   uniform mat4 uSunShadowMatrix;
   uniform int uHasSunShadow;
+  uniform int uMode;           // 0 = hideout rooms, 1 = unrecord rooms
 
   in vec2 vUv;
   out vec4 fragColor;
@@ -109,12 +110,21 @@ const VOLUMETRIC_RAYMARCH_FRAG = /* glsl */ `
     for (int s = 0; s < STEPS; s++) {
       vec3 wp = uCameraPos + rayDir * t;
 
-      // Strictly inside ONE of the 3 enclosed Hideout rooms (never fogging the exterior courtyard!)
-      bool inBasement = (wp.x > -11.98 && wp.x < 11.98 && wp.z > -8.98 && wp.z < 8.98 && wp.y > 0.02 && wp.y < 3.78);
-      bool inRange    = (wp.x >= 11.98 && wp.x < 30.98 && wp.z > -8.63 && wp.z < -3.07 && wp.y > 0.02 && wp.y < 3.78);
-      bool inParkour  = (wp.x > -1.58 && wp.x < 10.58 && wp.z >= 8.98 && wp.z < 26.78 && wp.y > 0.02 && wp.y < 5.08);
+      // Strictly inside enclosed indoor rooms (never fogging the exterior courtyard!)
+      bool inRoom = false;
+      if (uMode == 1) {
+        bool inVest = (wp.x > -2.42 && wp.x < 2.42 && wp.z > -4.92 && wp.z < -0.05 && wp.y > 1.2 && wp.y < 3.78);
+        bool inR2   = (wp.x > -6.34 && wp.x < 6.34 && wp.z > -17.44 && wp.z < -5.06 && wp.y > 1.2 && wp.y < 7.36);
+        bool inR3   = (wp.x > -6.34 && wp.x < 6.34 && wp.z > -30.84 && wp.z < -17.76 && wp.y > 4.2 && wp.y < 7.36);
+        inRoom = inVest || inR2 || inR3;
+      } else {
+        bool inBasement = (wp.x > -11.98 && wp.x < 11.98 && wp.z > -8.98 && wp.z < 8.98 && wp.y > 0.02 && wp.y < 3.78);
+        bool inRange    = (wp.x >= 11.98 && wp.x < 30.98 && wp.z > -8.63 && wp.z < -3.07 && wp.y > 0.02 && wp.y < 3.78);
+        bool inParkour  = (wp.x > -1.58 && wp.x < 10.58 && wp.z >= 8.98 && wp.z < 26.78 && wp.y > 0.02 && wp.y < 5.08);
+        inRoom = inBasement || inRange || inParkour;
+      }
 
-      if (inBasement || inRange || inParkour) {
+      if (inRoom) {
         vec4 sc = uSunShadowMatrix * vec4(wp, 1.0);
         if (sc.w > 0.0001) {
           vec3 proj = sc.xyz / sc.w;
@@ -191,6 +201,8 @@ const COMPOSITE_FRAG = /* glsl */ `
 
   uniform sampler2D tDiffuse;
   uniform sampler2D tVol;
+  uniform sampler2D tFgMask;
+  uniform float uHasFgMask;
   uniform float uVolGain;
 
   in vec2 vUv;
@@ -198,7 +210,9 @@ const COMPOSITE_FRAG = /* glsl */ `
 
   void main() {
     vec4 base = texture(tDiffuse, vUv);
-    vec3 vol = uVolGain > 0.001 ? texture(tVol, vUv).rgb * uVolGain : vec3(0.0);
+    float fg = uHasFgMask > 0.5 ? texture(tFgMask, vUv).r : 0.0;
+    float worldMask = 1.0 - smoothstep(0.08, 0.55, fg);
+    vec3 vol = uVolGain > 0.001 ? texture(tVol, vUv).rgb * (uVolGain * worldMask) : vec3(0.0);
     fragColor = vec4(base.rgb + vol, base.a);
   }
 `;
@@ -207,6 +221,7 @@ export class VolumetricLightPass extends Pass {
   private camera: THREE.PerspectiveCamera;
   private depthTex: THREE.DepthTexture;
   private dummyShadowTex: THREE.DepthTexture;
+  private dummyFgTex: THREE.DataTexture;
   private sunLight: THREE.DirectionalLight;
 
   private volRT: THREE.WebGLRenderTarget;
@@ -252,6 +267,10 @@ export class VolumetricLightPass extends Pass {
     this.dummyShadowTex.magFilter = THREE.LinearFilter;
     this.dummyShadowTex.needsUpdate = true;
 
+    // 1x1 black fallback mask so GLSL3 sampler2D tFgMask is always valid
+    this.dummyFgTex = new THREE.DataTexture(new Uint8Array([0, 0, 0, 255]), 1, 1, THREE.RGBAFormat);
+    this.dummyFgTex.needsUpdate = true;
+
     this.halfW = Math.max(1, Math.floor(width * 0.5));
     this.halfH = Math.max(1, Math.floor(height * 0.5));
 
@@ -285,6 +304,7 @@ export class VolumetricLightPass extends Pass {
         uSunPower: { value: 0 },
         uSunShadowMatrix: { value: new THREE.Matrix4() },
         uHasSunShadow: { value: 0 },
+        uMode: { value: 0 },
       },
       vertexShader: FULLSCREEN_VERT,
       fragmentShader: VOLUMETRIC_RAYMARCH_FRAG,
@@ -312,6 +332,8 @@ export class VolumetricLightPass extends Pass {
       uniforms: {
         tDiffuse: { value: null },
         tVol: { value: this.volRT.texture },
+        tFgMask: { value: this.dummyFgTex },
+        uHasFgMask: { value: 0.0 },
         uVolGain: { value: 1.0 },
       },
       vertexShader: FULLSCREEN_VERT,
@@ -325,10 +347,21 @@ export class VolumetricLightPass extends Pass {
     this.compQuad = new FullScreenQuad(this.compMat);
   }
 
+  public indoorMode: 'hideout' | 'unrecord' = 'hideout';
+
+  public setSunLight(sunLight: THREE.DirectionalLight): void {
+    this.sunLight = sunLight;
+  }
+
   public setDepthTexture(depthTex: THREE.DepthTexture): void {
     this.depthTex = depthTex;
     this.raymarchMat.uniforms.tDepth.value = depthTex;
     this.blurMat.uniforms.tDepth.value = depthTex;
+  }
+
+  public setFgMaskTexture(fgMaskTex: THREE.Texture | null): void {
+    this.compMat.uniforms.tFgMask.value = fgMaskTex ?? this.dummyFgTex;
+    this.compMat.uniforms.uHasFgMask.value = fgMaskTex ? 1.0 : 0.0;
   }
 
   public override setSize(width: number, height: number): void {
@@ -361,6 +394,7 @@ export class VolumetricLightPass extends Pass {
     u.uDensity.value = this.density * this.intensityScale;
     u.uNear.value = this.camera.near;
     u.uFar.value = this.camera.far;
+    u.uMode.value = this.indoorMode === 'unrecord' ? 1 : 0;
 
     this.sunLight.updateMatrixWorld();
     this.sunLight.target.updateMatrixWorld();
@@ -417,6 +451,7 @@ export class VolumetricLightPass extends Pass {
     this.volRT.dispose();
     this.blurRT.dispose();
     this.dummyShadowTex.dispose();
+    this.dummyFgTex.dispose();
     this.raymarchMat.dispose();
     this.blurMat.dispose();
     this.compMat.dispose();

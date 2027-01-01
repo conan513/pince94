@@ -155,7 +155,7 @@ export class BunkerPhysics {
           ? {
               minX: -24.0,
               maxX: 24.0,
-              minZ: -5.2,
+              minZ: -31.8,
               maxZ: 28.0,
               ceilingY: 18.0,
             }

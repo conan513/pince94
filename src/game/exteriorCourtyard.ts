@@ -473,9 +473,9 @@ const _ambGround = new THREE.Color();
 const _sunDir = new THREE.Vector3();
 const _cloudCol = new THREE.Color();
 const _nightSky = new THREE.Color(0x0c1424);
-const _dayZenith = new THREE.Color(0x4d739e);
-const _sunsetHorizon = new THREE.Color(0xde8b5b);
-const _overcastTint = new THREE.Color(0xbcc6d1);
+const _dayZenith = new THREE.Color(0x2462b0);
+const _sunsetHorizon = new THREE.Color(0xff7f36);
+const _overcastTint = new THREE.Color(0xe8edf5);
 const _tmpCol = new THREE.Color();
 
 const EXTERIOR_SHARED_VERT = /* glsl */ `
@@ -1304,13 +1304,12 @@ export function buildExteriorCourtyard(wells: ExteriorWindowWellSpec[]): Exterio
     // Sky horizon & zenith colors driven directly by timeOfDay
     _horizon.copy(tod.skyColor);
     if (goldenAmt > 0.01) {
-      _horizon.lerp(_sunsetHorizon, goldenAmt * 0.48);
+      _horizon.lerp(_sunsetHorizon, goldenAmt * 0.56);
     }
-    _zenith.copy(_nightSky).lerp(_dayZenith, dayAmt);
-    _zenith.lerp(tod.skyColor, 0.25);
+    _zenith.copy(_nightSky).lerp(_dayZenith, dayAmt).lerp(tod.skyColor, 0.14);
 
-    _sunCol.copy(tod.spotColor).multiplyScalar(THREE.MathUtils.lerp(0.18, 0.92, dayAmt));
-    _cloudCol.copy(_overcastTint).lerp(tod.skyColor, 0.42).lerp(_nightSky, nightAmt * 0.75);
+    _sunCol.copy(tod.spotColor).multiplyScalar(THREE.MathUtils.lerp(0.22, 1.05, dayAmt));
+    _cloudCol.copy(_overcastTint).lerp(tod.spotColor, dayAmt * 0.16).lerp(tod.skyColor, 0.22).lerp(_nightSky, nightAmt * 0.78);
 
     // Exterior ambient fill so buildings/trees are crisp by day and moody silhouettes at night
     _ambSky.copy(_horizon).multiplyScalar(THREE.MathUtils.lerp(0.24, 0.62, dayAmt));

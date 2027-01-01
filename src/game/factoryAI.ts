@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { FACTORY_LEVELS } from './factoryData';
 import { BunkerPhysics, GROUP_DEFAULT } from './physics';
 import { HumanoidRagdoll, RagdollBoneName } from './ragdoll';
+import type { WeaponId } from './types';
 
 export type EnemyState = 'patrol' | 'alert' | 'combat' | 'search' | 'dead';
 
@@ -23,6 +24,8 @@ export interface EnemyShotEvent {
   hitPlayer: boolean;
   damage: number;
   shooterPos: THREE.Vector3;
+  weaponId?: WeaponId;
+  impulse?: number;
 }
 
 interface EnemyDef {
@@ -423,6 +426,19 @@ export class FactoryAIManager {
 
   public getTotalCount(): number {
     return this.enemies.length;
+  }
+
+  public getCombatTension(playerPos: THREE.Vector3): number {
+    let tension = 0;
+    for (const e of this.enemies) {
+      if (e.state === 'dead' || e.state === 'patrol') continue;
+      const dist = e.pos.distanceTo(playerPos);
+      if (dist > 34) continue;
+      const prox = Math.max(0.15, 1 - dist / 34);
+      const weight = e.state === 'combat' ? 0.5 : e.state === 'alert' ? 0.3 : 0.2;
+      tension += prox * weight;
+    }
+    return Math.min(1, tension);
   }
 
   public resetAll(): void {

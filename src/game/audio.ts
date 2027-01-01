@@ -1,4 +1,5 @@
 import { PropMaterialSound } from './types';
+import { AdaptiveMusicMixer, AdaptiveMusicStatus } from './adaptiveMusic';
 
 export class BunkerAudio {
   private ctx: AudioContext | null = null;
@@ -10,8 +11,11 @@ export class BunkerAudio {
   private dripTimer = 0;
   private enabled = true;
   private volume = 0.55;
+  private musicEnabled = true;
+  private musicVolume = 0.65;
   private started = false;
   private noiseBuffer: AudioBuffer | null = null;
+  private readonly music = new AdaptiveMusicMixer();
 
   public unlock(): void {
     if (this.started) {
@@ -71,18 +75,36 @@ export class BunkerAudio {
       this.ventGain.connect(this.masterGain);
       ventSrc.start();
 
+      this.music.setSettings(this.enabled, this.musicEnabled, this.musicVolume);
+      this.music.attach(this.ctx, this.masterGain);
       this.started = true;
     } catch {
       // Audio blocked or unsupported
     }
   }
 
-  public setSettings(enabled: boolean, volume: number): void {
+  public setSettings(
+    enabled: boolean,
+    volume: number,
+    musicEnabled = this.musicEnabled,
+    musicVolume = this.musicVolume,
+  ): void {
     this.enabled = enabled;
     this.volume = volume;
+    this.musicEnabled = musicEnabled;
+    this.musicVolume = musicVolume;
     if (this.masterGain && this.ctx) {
       this.masterGain.gain.setTargetAtTime(enabled ? volume : 0, this.ctx.currentTime, 0.06);
     }
+    this.music.setSettings(enabled, musicEnabled, musicVolume);
+  }
+
+  public updateMusic(dt: number, pulseNorm: number, bpm: number): void {
+    this.music.update(dt, pulseNorm, bpm);
+  }
+
+  public getMusicStatus(): AdaptiveMusicStatus {
+    return this.music.getStatus();
   }
 
   public updateAmbience(dt: number, generatorLevel: number, ventilationLevel: number, genDist: number): void {
@@ -781,6 +803,7 @@ export class BunkerAudio {
   }
 
   public dispose(): void {
+    this.music.dispose();
     try {
       this.genOsc?.stop();
       this.genSubOsc?.stop();
